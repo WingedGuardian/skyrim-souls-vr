@@ -168,7 +168,39 @@ bool gate(vr::TrackedDeviceIndex_t index, const vr::VRControllerState_t* state, 
     return true;
 }
 
-bool fileMatches(HMODULE module) noexcept {
+// SkyrimVRTools build whose callback container layout was read from disassembly:
+// manager+0x28 std::unordered_set<Callback> (FNV-1a hash), list head at +0x30, size at +0x38,
+// node {next, prev, value@+0x10}.
+constexpr std::array<unsigned char, 32> vrToolsSha256 = {
+    0x99, 0x6f, 0x39, 0xf7, 0x84, 0x10, 0x98, 0x54, 0xe1, 0xce, 0x66, 0xbf, 0xcf, 0xa5, 0x0a, 0x9f,
+    0x3c, 0xaa, 0x6a, 0x7c, 0xa1, 0x56, 0xf5, 0xe3, 0x34, 0x60, 0x87, 0x88, 0xc4, 0x54, 0x3b, 0x39};
+
+enum class Member { present, absent, unknown };
+
+// Read-only walk of SkyrimVRTools' callback list. SEH keeps a wrong layout from crashing; the
+// count must match the stored size exactly or the answer is "unknown".
+Member membershipRaw(const void* manager, Callback callback) noexcept {
+    __try {
+        const auto* object = static_cast<const unsigned char*>(manager);
+        const auto head = *reinterpret_cast<const std::uintptr_t* const*>(object + 0x30);
+        const auto size = *reinterpret_cast<const std::uint64_t*>(object + 0x38);
+        if (!head || size > 64) return Member::unknown;
+        bool found = false;
+        std::uint64_t count = 0;
+        auto node = reinterpret_cast<const std::uintptr_t*>(head[0]);
+        while (node != head) {
+            if (!node || ++count > size) return Member::unknown;
+            if (reinterpret_cast<Callback>(node[2]) == callback) found = true;
+            node = reinterpret_cast<const std::uintptr_t*>(node[0]);
+        }
+        if (count != size) return Member::unknown;
+        return found ? Member::present : Member::absent;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return Member::unknown;
+    }
+}
+
+bool fileMatches(HMODULE module, const std::array<unsigned char, 32>& expected) noexcept {
     std::array<wchar_t, 1024> path{};
     const auto length = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
     if (!length || length >= path.size()) return false;
@@ -196,7 +228,7 @@ bool fileMatches(HMODULE module) noexcept {
         BCryptDestroyHash(hash);
     }
     BCryptCloseAlgorithmProvider(algorithm, 0);
-    return ok && digest == skyuiSha256;
+    return ok && digest == expected;
 }
 }  // namespace
 
@@ -214,7 +246,7 @@ void install(unsigned long mainThreadId) noexcept {
         record("SkyUI VR is not loaded; gate not needed\n");
         return;
     }
-    if (!fileMatches(module)) {
+    if (!fileMatches(module, skyuiSha256)) {
         record("SkyUI-VR.dll is not the SkyUI VR 1.2.2 build this gate knows; SkyUI left unchanged\n");
         return;
     }
@@ -233,10 +265,33 @@ void install(unsigned long mainThreadId) noexcept {
     }
     skyui = reinterpret_cast<Callback>(base + callbackRva);
     mainThread = mainThreadId;
+    const bool verifiable = fileMatches(tools, vrToolsSha256);
+    const auto check = [&](Callback cb) { return verifiable ? membershipRaw(manager, cb) : Member::unknown; };
+    const auto before = check(skyui);
+    if (verifiable && before != Member::present) {
+        record("SkyrimVRTools callback list could not be read as expected; SkyUI left unchanged\n");
+        return;
+    }
     // Register first: if anything went wrong between the two calls SkyUI would see a poll twice,
     // never miss one.
     manager->RegisterControllerStateCB(&gate);
     manager->UnregisterControllerStateCB(skyui);
-    record("Installed SkyUI VR controller gate: polls from other threads reach SkyUI on the UI task\n");
+    if (!verifiable) {
+        record("Installed SkyUI VR controller gate (unknown SkyrimVRTools build: removal of SkyUI's own "
+               "callback is not verified)\n");
+        return;
+    }
+    const auto skyuiAfter = check(skyui), gateAfter = check(&gate);
+    if (skyuiAfter == Member::absent && gateAfter == Member::present) {
+        record("Installed SkyUI VR controller gate; verified SkyUI's own callback removed and the gate "
+               "registered\n");
+        return;
+    }
+    // Anything else: put SkyUI back exactly as it was and take the gate out.
+    manager->RegisterControllerStateCB(skyui);
+    manager->UnregisterControllerStateCB(&gate);
+    record(check(skyui) == Member::present && check(&gate) == Member::absent
+               ? "SkyrimVRTools did not swap the callbacks as expected; SkyUI restored to stock\n"
+               : "SkyrimVRTools did not swap the callbacks as expected and stock could not be confirmed\n");
 }
 }  // namespace skyuiGate

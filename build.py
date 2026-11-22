@@ -130,11 +130,12 @@ def main():
     run('link-native_tests', 'link.exe', *link, '/SUBSYSTEM:CONSOLE', f'/OUT:{OUT / "native_tests.exe"}',
         OUT / 'native_tests.obj', OUT / 'inventory_runtime.obj', OUT / 'owned_inventory_close.obj')
     tests['native'] = run('run-native_tests', OUT / 'native_tests.exe', OUT / 'native_tests-owned.log').strip()
-    for name in ['inventory_policy_tests', 'config_loader_host', 'slot_tests']:
+    for name in ['inventory_policy_tests', 'config_loader_host', 'slot_tests', 'gate_membership_tests']:
         run(f'compile-{name}', 'cl.exe', *cxx, f'/I{TESTS}', f'/Fo{OUT / (name + ".obj")}', TESTS / f'{name}.cpp')
         run(f'link-{name}', 'link.exe', *link, '/SUBSYSTEM:CONSOLE', f'/OUT:{OUT / (name + ".exe")}', OUT / f'{name}.obj')
     tests['inventory_policy'] = run('run-inventory_policy_tests', OUT / 'inventory_policy_tests.exe').strip()
     tests['slots'] = run('run-slot_tests', OUT / 'slot_tests.exe').strip()
+    tests['gate_membership'] = run('run-gate_membership_tests', OUT / 'gate_membership_tests.exe').strip()
     run('compile-menu_policy_tests', 'cl.exe', '/nologo', '/std:c++20', '/W4', '/WX', '/EHsc', f'/I{SRC}',
         f'/Fe{OUT / "menu_policy_tests.exe"}', f'/Fo{OUT / "menu_policy_tests.obj"}', TESTS / 'menu_policy_tests.cpp')
     tests['menu_policy'] = run('run-menu_policy_tests', OUT / 'menu_policy_tests.exe').strip()
