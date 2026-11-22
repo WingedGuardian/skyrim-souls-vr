@@ -22,7 +22,9 @@ menu script then runs on two threads at once, which can crash.
 The plugin therefore re-registers SkyUI VR's controller callback with SkyrimVRTools behind a gate. Every
 poll, from any thread, is delivered to SkyUI from the SKSE UI task, newest state per controller, so SkyUI's
 menu script runs only where SKSE runs UI work. The swap is verified at startup; if it did not happen
-exactly, SkyUI is restored to stock. No SkyUI file is replaced and no SkyUI code is patched. The
+exactly, SkyUI is restored to stock; with an unrecognized SkyrimVRTools build the gate does not install.
+A press and release that both land between two UI tasks (under ~20 ms) reach SkyUI as one state.
+No SkyUI file is replaced and no SkyUI code is patched. The
 gate only acts on the SkyUI VR 1.2.2 DLL (checked by file hash and callback bytes); with any other SkyUI
 build it leaves SkyUI alone and says so in `SkyrimSoulsVR-skyui-gate.log`.
 

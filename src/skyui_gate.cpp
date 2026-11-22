@@ -79,7 +79,9 @@ DWORD startupThread{};
 std::uintptr_t engine{};  // set only for the exact Skyrim VR 1.4.15 image
 std::array<Slot, maxDevices> slots;
 std::atomic<bool> queued{};
-std::atomic<std::uint64_t> startupPolls{}, otherPolls{}, refused{}, tasks{}, delivered{}, owned{}, unowned{};
+std::atomic<std::uint64_t> queuedAt{};
+SRWLOCK deliveryLock = SRWLOCK_INIT;  // SkyUI is called by one drain at a time
+std::atomic<std::uint64_t> startupPolls{}, otherPolls{}, refused{}, tasks{}, delivered{}, owned{}, unowned{}, contended{}, requeued{};
 std::atomic<std::uint64_t> lastSummary{}, summarizedPolls{};
 HANDLE logHandle = INVALID_HANDLE_VALUE;
 
@@ -110,19 +112,19 @@ void record(const char* line) noexcept {
 
 void summarize() noexcept {  // from the UI task
     const auto now = GetTickCount64();
-    if (now - lastSummary.load() < 30000) return;
-    lastSummary.store(now);
+    auto last = lastSummary.load();
+    if (now - last < 30000 || !lastSummary.compare_exchange_strong(last, now)) return;
     const auto polls = startupPolls.load() + otherPolls.load();
-    if (polls == summarizedPolls.load()) return;
-    summarizedPolls.store(polls);
+    if (summarizedPolls.exchange(polls) == polls) return;
     char line[256];
     std::snprintf(line, sizeof(line),
                   "polls startup-thread=%llu other=%llu refused=%llu; UI tasks=%llu delivered=%llu "
-                  "(UI locks owned=%llu, not owned=%llu)\n",
+                  "(UI locks owned=%llu, not owned=%llu) contended=%llu requeued=%llu\n",
                   static_cast<unsigned long long>(startupPolls.load()), static_cast<unsigned long long>(otherPolls.load()),
                   static_cast<unsigned long long>(refused.load()), static_cast<unsigned long long>(tasks.load()),
                   static_cast<unsigned long long>(delivered.load()), static_cast<unsigned long long>(owned.load()),
-                  static_cast<unsigned long long>(unowned.load()));
+                  static_cast<unsigned long long>(unowned.load()), static_cast<unsigned long long>(contended.load()),
+                  static_cast<unsigned long long>(requeued.load()));
     record(line);
 }
 
@@ -130,6 +132,12 @@ void drain() noexcept {  // SKSE UI task
     // seq_cst exchange orders this clear before the fresh loads below (pairs with gate()).
     queued.exchange(false, std::memory_order_seq_cst);
     ++tasks;
+    // UI tasks run on several job threads; never let two of them call SkyUI at once. A drain that
+    // finds another one delivering leaves its slots fresh for the next task.
+    if (!TryAcquireSRWLockExclusive(&deliveryLock)) {
+        ++contended;
+        return;
+    }
     const bool ownsLocks = deliveringThreadOwnsUi();
     for (std::uint32_t i = 0; i < maxDevices; ++i) {
         auto& slot = slots[i];
@@ -146,6 +154,7 @@ void drain() noexcept {  // SKSE UI task
         auto out = copy;
         skyui(i, &copy, size, &out);
     }
+    ReleaseSRWLockExclusive(&deliveryLock);
     summarize();
 }
 
@@ -164,7 +173,13 @@ bool gate(vr::TrackedDeviceIndex_t index, const vr::VRControllerState_t* state, 
     slot.size = size;
     slot.fresh.store(true, std::memory_order_seq_cst);
     ReleaseSRWLockExclusive(&slot.lock);
-    if (!queued.exchange(true, std::memory_order_seq_cst)) {
+    // Queue a drain if none is pending, or if the pending one has not run for 250 ms (a dropped or
+    // stalled task must not starve SkyUI for the rest of the session).
+    const auto now = GetTickCount64();
+    const bool stale = queued.load(std::memory_order_seq_cst) && now - queuedAt.load() > 250;
+    if (stale) ++requeued;
+    if (!queued.exchange(true, std::memory_order_seq_cst) || stale) {
+        queuedAt.store(now);
         const auto* taskInterface = SKSE::GetTaskInterface();
         bool added = false;
         if (taskInterface) {
@@ -242,13 +257,15 @@ bool fileMatches(HMODULE module, const std::array<unsigned char, 32>& expected) 
 }
 }  // namespace
 
-void install(unsigned long mainThreadId) noexcept {
+void install(unsigned long startupThreadId) noexcept {
     static std::atomic_flag attempted{};
     if (attempted.test_and_set()) return;
     try {
         if (auto dir = SKSE::log::log_directory()) {
-            logHandle = CreateFileW((*dir / L"SkyrimSoulsVR-skyui-gate.log").c_str(), GENERIC_WRITE,
-                                    FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            const auto path = *dir / L"SkyrimSoulsVR-skyui-gate.log";
+            DeleteFileW(path.c_str());
+            logHandle = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
         }
     } catch (...) {}
     const HMODULE module = GetModuleHandleW(L"SkyUI-VR.dll");
@@ -274,25 +291,24 @@ void install(unsigned long mainThreadId) noexcept {
         return;
     }
     skyui = reinterpret_cast<Callback>(base + callbackRva);
-    startupThread = mainThreadId;
+    startupThread = startupThreadId;
     if (const auto image = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)); image && expectedEngine(image))
         engine = image;
     const bool verifiable = fileMatches(tools, vrToolsSha256);
     const auto check = [&](Callback cb) { return verifiable ? membershipRaw(manager, cb) : Member::unknown; };
+    if (!verifiable) {
+        record("Unknown SkyrimVRTools build: the callback swap cannot be verified; SkyUI left unchanged\n");
+        return;
+    }
     const auto before = check(skyui);
-    if (verifiable && before != Member::present) {
+    if (before != Member::present) {
         record("SkyrimVRTools callback list could not be read as expected; SkyUI left unchanged\n");
         return;
     }
-    // Register first: if anything went wrong between the two calls SkyUI would see a poll twice,
-    // never miss one.
+    // Register first so SkyUI is never left without input between the two calls; the check below
+    // undoes the swap if it did not come out exactly as intended.
     manager->RegisterControllerStateCB(&gate);
     manager->UnregisterControllerStateCB(skyui);
-    if (!verifiable) {
-        record("Installed SkyUI VR controller gate (unknown SkyrimVRTools build: removal of SkyUI's own "
-               "callback is not verified)\n");
-        return;
-    }
     const auto skyuiAfter = check(skyui), gateAfter = check(&gate);
     if (skyuiAfter == Member::absent && gateAfter == Member::present) {
         record("Installed SkyUI VR controller gate (all polls via the UI task); verified SkyUI's own callback "
