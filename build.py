@@ -1,0 +1,159 @@
+"""Build Skyrim Souls VR (SkyrimSoulsVRInventory.dll) and run its offline tests.
+
+Requirements (Windows, x64):
+  * MSVC 2022 build tools (found through vswhere), Windows 10/11 SDK
+  * CommonLibSSE-NG source (alandtse/CommonLibSSE-NG, commit 729c75cd used for 1.0) and
+    CommonLibSSE.lib built from it: Release, ENABLE_SKYRIM_VR=ON, SE/AE off,
+    MultiThreadedDLL, vcpkg triplet x64-windows-static-md
+  * vcpkg x64-windows-static-md packages: spdlog, fmt, directxtk, directxmath, rapidcsv, simpleini
+
+Example:
+  python build.py --commonlib C:/src/CommonLibSSE-NG --commonlib-lib C:/src/CommonLibSSE-NG/build/CommonLibSSE.lib
+                  --vcpkg C:/vcpkg/installed
+
+No game is launched and nothing is installed; output goes to ./build.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+HERE = Path(__file__).resolve().parent
+SRC, TESTS, OUT = HERE / 'src', HERE / 'tests', HERE / 'build'
+TRIPLET = 'x64-windows-static-md'
+PACKAGES = ['spdlog', 'fmt', 'directxtk', 'directxmath', 'rapidcsv', 'simpleini']
+SYSTEM_LIBS = ['kernel32.lib', 'advapi32.lib', 'bcrypt.lib', 'd3d11.lib', 'd3dcompiler.lib', 'dbghelp.lib',
+               'dxgi.lib', 'ole32.lib', 'user32.lib', 'version.lib', 'shell32.lib']
+DLL_UNITS = ['controller_menus', 'plugin', 'native', 'inventory_runtime', 'owned_inventory_close']  # 1.0 link order
+NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+LOADER_CASES = [  # (label, ini text, plugin loads, expected pools)
+    ('off', '[General]\nControllerMenus=0\n', True, 0),
+    ('product', '[General]\nControllerMenus=1\n', True, 1),
+    ('magic', '[General]\nControllerMenus=1\nMagicUnpause=1\n', True, 1),
+    ('magic-without-controller', '[General]\nMagicUnpause=1\n', False, 0),
+    ('invalid-magic', '[General]\nControllerMenus=1\nMagicUnpause=yes\n', False, 0),
+    ('old', '[General]\nInventoryUnpause=1\nRelocateNormalPhase=1\n', True, 1),
+    ('mixed', '[General]\nControllerMenus=1\nRelocateNormalPhase=1\n', False, 0),
+    ('invalid', '[General]\nControllerMenus=yes\n', False, 0),
+]
+
+
+def sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def msvc_environment(vs_version=None, toolset=None):
+    """vs_version: vswhere range such as "[17.0,18.0)" (VS 2022); toolset: vcvars -vcvars_ver, e.g. 14.44."""
+    vswhere = Path(os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)')) / 'Microsoft Visual Studio/Installer/vswhere.exe'
+    query = [str(vswhere), '-latest', '-products', '*', '-requires',
+             'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath']
+    if vs_version:
+        query[2:2] = ['-version', vs_version]
+    install = subprocess.run(query, capture_output=True, text=True, check=True, creationflags=NO_WINDOW).stdout.strip()
+    if not install:
+        raise SystemExit('MSVC x64 build tools not found' + (f' for Visual Studio {vs_version}' if vs_version else ''))
+    vcvars = Path(install) / 'VC/Auxiliary/Build/vcvars64.bat'
+    ver = f' -vcvars_ver={toolset}' if toolset else ''
+    dump = subprocess.run(f'"{vcvars}"{ver} >nul && set', shell=True, capture_output=True, text=True, check=True,
+                          creationflags=NO_WINDOW).stdout
+    env = dict(line.split('=', 1) for line in dump.splitlines() if '=' in line)
+    if 'VCToolsVersion' not in env:
+        raise SystemExit(f'vcvars64 did not set up a toolset (toolset={toolset!r})')
+    return env
+
+
+def package_dirs(vcpkg):
+    vcpkg = Path(vcpkg)
+    installed = vcpkg / TRIPLET
+    if (installed / 'include').is_dir():
+        return [installed / 'include'], [installed / 'lib']
+    dirs = [vcpkg / f'{p}_{TRIPLET}' for p in PACKAGES]
+    missing = [d for d in dirs if not (d / 'include').is_dir()]
+    if missing:
+        raise SystemExit('vcpkg packages not found: ' + ', '.join(map(str, missing)))
+    return [d / 'include' for d in dirs], [d / 'lib' for d in dirs]
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--commonlib', required=True, type=Path, help='CommonLibSSE-NG source root')
+    ap.add_argument('--commonlib-lib', required=True, type=Path, help='CommonLibSSE.lib built for VR')
+    ap.add_argument('--vcpkg', required=True, type=Path,
+                    help='vcpkg "installed" dir, or a "packages" dir with <pkg>_x64-windows-static-md folders')
+    ap.add_argument('--vs-version', help='vswhere version range, e.g. "[17.0,18.0)" for Visual Studio 2022')
+    ap.add_argument('--toolset', help='MSVC toolset for vcvars, e.g. 14.44 (1.0 was built with 14.44.35207)')
+    args = ap.parse_args()
+
+    env = msvc_environment(args.vs_version, args.toolset)
+    print(f'MSVC {env["VCToolsVersion"]} from {env.get("VSINSTALLDIR", "?")}')
+    includes, libdirs = package_dirs(args.vcpkg)
+    libs = {name: next((d / name for d in libdirs if (d / name).is_file()), None)
+            for name in ['spdlog.lib', 'fmt.lib', 'DirectXTK.lib']}
+    if None in libs.values():
+        raise SystemExit('missing vcpkg libraries: ' + ', '.join(k for k, v in libs.items() if v is None))
+    OUT.mkdir(exist_ok=True)
+
+    cxx = ['/nologo', '/c', '/std:c++latest', '/O2', '/W4', '/WX', '/EHsc', '/MD', '/utf-8', '/Zc:tlsGuards',
+           '/Zc:preprocessor', '/Zc:__cplusplus', '/DENABLE_SKYRIM_VR=1', '/DNOMINMAX', '/DWINVER=0x0602',
+           '/D_WIN32_WINNT=0x0602', '/DSPDLOG_COMPILED_LIB', '/DSPDLOG_FMT_EXTERNAL', f'/I{SRC}',
+           f'/external:I{args.commonlib / "include"}', f'/external:I{args.commonlib / "extern/openvr/headers"}',
+           *[f'/external:I{d}' for d in includes], '/external:W0']
+    link = ['/nologo', '/MACHINE:X64', '/INCREMENTAL:NO', str(args.commonlib_lib), *map(str, libs.values()), *SYSTEM_LIBS]
+
+    def run(label, exe, *cmd):
+        if not Path(str(exe)).is_absolute():
+            found = shutil.which(str(exe), path=env.get('PATH') or env.get('Path'))
+            if not found:
+                raise SystemExit(f'{exe} not found on the MSVC PATH')
+            exe = found
+        result = subprocess.run([str(exe), *[str(c) for c in cmd]], cwd=OUT, env=env, capture_output=True, text=True,
+                                errors='replace', creationflags=NO_WINDOW)
+        (OUT / f'{label}.log').write_text(result.stdout + result.stderr, encoding='utf-8')
+        if result.returncode:
+            raise SystemExit(f'{label} failed ({result.returncode}):\n{(result.stdout + result.stderr)[-3000:]}')
+        return result.stdout
+
+    for unit in DLL_UNITS:
+        run(f'compile-{unit}', 'cl.exe', *cxx, f'/Fo{OUT / (unit + ".obj")}', SRC / f'{unit}.cpp')
+    dll = OUT / 'SkyrimSoulsVRInventory.dll'
+    run('link-dll', 'link.exe', '/DLL', *link, f'/OUT:{dll}', *[OUT / f'{u}.obj' for u in DLL_UNITS])
+
+    tests = {}
+    # Native runtime tests (exercise the inventory runtime and owned-close objects of the DLL itself).
+    run('compile-native_tests', 'cl.exe', *cxx, f'/I{TESTS}', f'/Fo{OUT / "native_tests.obj"}', TESTS / 'native_tests.cpp')
+    run('link-native_tests', 'link.exe', *link, '/SUBSYSTEM:CONSOLE', f'/OUT:{OUT / "native_tests.exe"}',
+        OUT / 'native_tests.obj', OUT / 'inventory_runtime.obj', OUT / 'owned_inventory_close.obj')
+    tests['native'] = run('run-native_tests', OUT / 'native_tests.exe', OUT / 'native_tests-owned.log').strip()
+    for name in ['inventory_policy_tests', 'config_loader_host', 'slot_tests']:
+        run(f'compile-{name}', 'cl.exe', *cxx, f'/I{TESTS}', f'/Fo{OUT / (name + ".obj")}', TESTS / f'{name}.cpp')
+        run(f'link-{name}', 'link.exe', *link, '/SUBSYSTEM:CONSOLE', f'/OUT:{OUT / (name + ".exe")}', OUT / f'{name}.obj')
+    tests['inventory_policy'] = run('run-inventory_policy_tests', OUT / 'inventory_policy_tests.exe').strip()
+    tests['slots'] = run('run-slot_tests', OUT / 'slot_tests.exe').strip()
+    run('compile-menu_policy_tests', 'cl.exe', '/nologo', '/std:c++20', '/W4', '/WX', '/EHsc', f'/I{SRC}',
+        f'/Fe{OUT / "menu_policy_tests.exe"}', f'/Fo{OUT / "menu_policy_tests.obj"}', TESTS / 'menu_policy_tests.cpp')
+    tests['menu_policy'] = run('run-menu_policy_tests', OUT / 'menu_policy_tests.exe').strip()
+
+    # Loader configuration cases: the real DLL is loaded by a host process with each INI.
+    ini = dll.with_suffix('.ini')
+    loader = {}
+    for label, text, loads, pools in LOADER_CASES:
+        ini.write_text(text)
+        result = json.loads(run(f'loader-{label}', OUT / 'config_loader_host.exe',
+                                'valid-config' if loads else 'bad-config', dll))
+        if bool(result['load']) != loads or result['pools'] != pools:
+            raise SystemExit(f'loader case {label}: expected load={loads} pools={pools}, got {result}')
+        loader[label] = 'pass'
+    ini.unlink()
+
+    report = {'dll': dll.name, 'dll_sha256': sha256(dll), 'msvc': env['VCToolsVersion'],
+              'windows_sdk': env.get('WindowsSDKVersion', '').strip('\\'), 'tests': tests, 'loader_cases': loader,
+              'commonlib_lib_sha256': sha256(args.commonlib_lib)}
+    (OUT / 'build-report.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == '__main__':
+    main()

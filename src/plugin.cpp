@@ -1,0 +1,123 @@
+#include <SKSE/Impl/PCH.h>
+#include <SKSE/SKSE.h>
+#include <Windows.h>
+#include <SimpleIni.h>
+#include "loader.hpp"
+#include "native_phase.hpp"
+
+namespace soulsInventory::native {void configureInventory(bool enabled) noexcept;}
+namespace controllerMenus {void install(bool unpauseMagic) noexcept;}
+namespace soulsLoader {namespace {
+bool useControllerMenus{}, magicUnpause{};
+bool observeNormalPhase{},inventoryUnpause{};
+static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
+std::atomic<std::uint32_t> phase{},why{},queries{},loads{},registrations{},mask{},events{},ignored{},duplicates{},configPresent{},runtime{},skse{};
+constexpr std::uint32_t skseFloor=(2u<<24)|(12u<<4),runtimeFloor=(1u<<24)|(4u<<16)|(15u<<4);
+Why valid(const SKSE::QueryInterface* api) noexcept {
+    if(!api)return Why::argument;
+    if(api->IsEditor())return Why::editor;
+    const auto& raw=*reinterpret_cast<const SKSE::Impl::SKSEInterface*>(api);
+#ifndef SOULS_OMIT_RUNTIME_CHECK
+    if((raw.runtimeVersion&0xFu)!=1 || (raw.runtimeVersion&~0xFu)<runtimeFloor)return Why::runtime;
+#endif
+    if(raw.skseVersion<skseFloor)return Why::skse;
+    return Why::none;
+}
+bool pointerPrefix(const SKSE::LoadInterface* api) noexcept {
+    const auto& raw=*reinterpret_cast<const SKSE::Impl::SKSEInterface*>(api);
+    return raw.QueryInterface && raw.GetPluginHandle && raw.GetReleaseIndex && raw.GetPluginInfo;
+}
+void message(SKSE::MessagingInterface::Message* msg) noexcept {
+    if(!msg || !msg->sender || std::strcmp(msg->sender,"SKSE")){++ignored;return;}
+    if (useControllerMenus && msg->type == SKSE::MessagingInterface::kDataLoaded) controllerMenus::install(magicUnpause);
+    soulsInventory::native::lifecycle(msg->type);
+    unsigned bit{};
+    switch(msg->type){
+    case SKSE::MessagingInterface::kPostLoad:bit=1;break;
+    case SKSE::MessagingInterface::kPostPostLoad:bit=2;break;
+    case SKSE::MessagingInterface::kInputLoaded:bit=4;break;
+    case SKSE::MessagingInterface::kDataLoaded:bit=8;break;
+    default:++ignored;return;
+    }
+    ++events;if(mask.fetch_or(bit)&bit)++duplicates;
+}
+Why config(){
+    HMODULE self{};std::array<wchar_t,1024> path{};
+    if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(&config),&self))return Why::configIo;
+    const auto size=GetModuleFileNameW(self,path.data(),static_cast<DWORD>(path.size()));
+    if(!size || size>=path.size())return Why::configIo;
+    auto iniPath=std::filesystem::path(path.data());iniPath.replace_extension(L".ini");
+    const auto file=CreateFileW(iniPath.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(file==INVALID_HANDLE_VALUE){const auto error=GetLastError();return error==ERROR_FILE_NOT_FOUND || error==ERROR_PATH_NOT_FOUND?Why::none:Why::configIo;}
+    struct Close {HANDLE file;~Close(){CloseHandle(file);}} close{file};
+    configPresent=1;LARGE_INTEGER length{};
+    if(!GetFileSizeEx(file,&length) || length.QuadPart<0 || length.QuadPart>4096)return Why::configIo;
+    std::array<char,4097> bytes{};DWORD read{};
+    if(!ReadFile(file,bytes.data(),static_cast<DWORD>(length.QuadPart),&read,nullptr) || read!=static_cast<DWORD>(length.QuadPart))return Why::configIo;
+    if(std::memchr(bytes.data(),0,read))return Why::configValue;
+    CSimpleIniA ini;
+    if(ini.LoadData(bytes.data(),read)<0)return Why::configValue;
+    const auto* value=ini.GetValue("General","GameplayEnabled","0");
+    if(!std::strcmp(value,"0")){
+        const auto* observe=ini.GetValue("General","RelocateNormalPhase","0");
+        if(std::strcmp(observe,"0") && std::strcmp(observe,"1"))return Why::configValue;
+        const auto* unpause=ini.GetValue("General","InventoryUnpause","0");
+        if(std::strcmp(unpause,"0") && std::strcmp(unpause,"1"))return Why::configValue;
+        observeNormalPhase=!std::strcmp(observe,"1");inventoryUnpause=!std::strcmp(unpause,"1");
+        const auto* controller = ini.GetValue("General","ControllerMenus","0");
+        if(std::strcmp(controller,"0") && std::strcmp(controller,"1"))return Why::configValue;
+        useControllerMenus=!std::strcmp(controller,"1");
+        const auto* magic = ini.GetValue("General","MagicUnpause","0");
+        if(std::strcmp(magic,"0") && std::strcmp(magic,"1"))return Why::configValue;
+        magicUnpause=!std::strcmp(magic,"1");
+        if(magicUnpause && !useControllerMenus)return Why::configValue;
+        if(useControllerMenus && (inventoryUnpause || observeNormalPhase))return Why::configValue;
+        if(inventoryUnpause && !observeNormalPhase)return Why::configValue;
+        return Why::none;
+    }
+    return !std::strcmp(value,"1")?Why::unsupportedGameplay:Why::configValue;
+}
+bool refuse(Why reason) noexcept {why=static_cast<std::uint32_t>(reason);phase=static_cast<std::uint32_t>(Phase::refused);return false;}
+}}
+extern "C" __declspec(dllexport) bool SKSEPlugin_Query(const SKSE::QueryInterface* api,SKSE::PluginInfo* info) noexcept {
+    ++soulsLoader::queries;
+    if(!info)return false;
+    info->infoVersion=SKSE::PluginInfo::kVersion;info->name="SkyrimSoulsVRInventory";info->version=1;
+    return soulsLoader::valid(api)==soulsLoader::Why::none;
+}
+extern "C" __declspec(dllexport) bool SKSEPlugin_Load(const SKSE::LoadInterface* api) noexcept {
+    using namespace soulsLoader;++loads;
+    std::uint32_t expected=static_cast<std::uint32_t>(Phase::fresh);
+    if(!phase.compare_exchange_strong(expected,static_cast<std::uint32_t>(Phase::loading)))return expected==static_cast<std::uint32_t>(Phase::loaded);
+    const auto preflight=valid(api);if(preflight!=Why::none)return refuse(preflight);
+    if(!pointerPrefix(api))return refuse(Why::interfacePointer);
+    const auto& raw=*reinterpret_cast<const SKSE::Impl::SKSEInterface*>(api);runtime=raw.runtimeVersion;skse=raw.skseVersion;
+    try{
+        const auto parsed=config();if(parsed!=Why::none)return refuse(parsed);
+        const auto messaging=api->QueryInterface<SKSE::MessagingInterface>(SKSE::LoadInterface::kMessaging);
+        const auto* proxy=reinterpret_cast<const SKSE::Impl::SKSEMessagingInterface*>(messaging);
+        if(!proxy || proxy->interfaceVersion<2 || !proxy->RegisterListener || !proxy->GetEventDispatcher || api->GetPluginHandle()==static_cast<SKSE::PluginHandle>(-1))return refuse(Why::messaging);
+        const auto object=api->QueryInterface<SKSE::ObjectInterface>(SKSE::LoadInterface::kObject);
+        const auto* objects=reinterpret_cast<const SKSE::Impl::SKSEObjectInterface*>(object);
+        if(objects && (!objects->GetDelayFunctorManager || !objects->GetObjectRegistry || !objects->GetPersistentObjectStorage))return refuse(Why::interfacePointer);
+        SKSE::Init(api,{.log=false,.trampoline=observeNormalPhase || useControllerMenus,.trampolineSize=128});
+        if(SKSE::GetMessagingInterface()!=messaging)return refuse(Why::messaging);
+        soulsInventory::native::configure(observeNormalPhase);
+        soulsInventory::native::configureInventory(inventoryUnpause);
+        const bool registered=messaging->RegisterListener("SKSE",message);
+#ifndef SOULS_OMIT_REGISTRATION_GUARD
+        if(!registered)return refuse(Why::registration);
+#else
+        (void)registered;
+#endif
+        // SKSE retains this callback for process lifetime. Nothing fallible follows.
+        ++registrations;phase=static_cast<std::uint32_t>(Phase::loaded);return true;
+    }catch(...){return refuse(Why::exception);}
+}
+extern "C" __declspec(dllexport) bool SkyrimSoulsVRLoader_Status(soulsLoader::Snapshot* out,std::uint32_t bytes) noexcept {
+    if(!out || bytes!=sizeof(*out))return false;
+    using namespace soulsLoader;
+    *out={sizeof(*out),1,phase.load(),why.load(),queries.load(),loads.load(),registrations.load(),mask.load(),events.load(),ignored.load(),duplicates.load(),configPresent.load(),runtime.load(),skse.load()};
+    return true;
+}

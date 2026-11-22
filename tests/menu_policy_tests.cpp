@@ -1,0 +1,84 @@
+#include "menu_policy.hpp"
+#include <cstdio>
+#include <initializer_list>
+#include <cstdlib>
+
+using namespace controllerMenus;
+unsigned checks{};
+void check(bool condition, const char* description) {
+    if (!condition) { std::fprintf(stderr, "Failed: %s\n", description); std::exit(1); }
+    ++checks;
+}
+
+int main() {
+    // Controller trace supplied these flags while on the native stack.
+    for (const unsigned captured : {0xcc41u, 0x4a5c3u, 0x4a4cbu}) {
+        const unsigned offStack = captured & ~onStackBit;
+        for (unsigned result : {0u, 2u}) {
+            unsigned flags = offStack;
+            check(applyShow(flags, 1, result, true, true, true) == Decision::changed, "accepted Show");
+            check(flags == (offStack & ~pauseBit), "preserve other flags, including save permission");
+            check(applyShow(flags, 1, result, true, true, true) == Decision::alreadyUnpaused, "cached revisit");
+        }
+        for (unsigned message : {0u, 2u, 3u, 4u, 6u, 7u, 8u, 12u}) {
+            unsigned flags = offStack;
+            check(applyShow(flags, message, 0, true, true, true) == Decision::forwarded && flags == offStack,
+                  "other native messages");
+        }
+        for (unsigned mask = 0; mask < 7; ++mask) {
+            unsigned flags = offStack;
+            check(applyShow(flags, 1, 0, mask & 1, mask & 2, mask & 4) == Decision::forwarded && flags == offStack,
+                  "wrong route, menu or locks");
+        }
+        for (unsigned result : {1u, 99u}) {
+            unsigned flags = offStack;
+            check(applyShow(flags, 1, result, true, true, true) == Decision::ignoredShow && flags == offStack,
+                  "refused or unknown native Show result");
+        }
+        for (unsigned extra : {onStackBit, 0x20u, 0x1000000u}) {
+            unsigned flags = offStack | extra;
+            check(applyShow(flags, 1, 0, true, true, true) != Decision::changed && flags == (offStack | extra),
+                  "preserve an already-open or freeze-frame menu");
+        }
+    }
+    for (unsigned bits = 0; bits < 8; ++bits) {
+        bool same = bits & 1, absent = bits & 2, marked = bits & 4;
+        auto expected = !same ? CloseAction::forget :
+                        (absent && !marked) ? CloseAction::restoreCached : CloseAction::keepWatching;
+        check(closeAction(same, absent, marked) == expected, "only restore an owned, off-stack cached object");
+    }
+    // Replay the observed overlapping parent/child stack and an unrelated pausing dialog.
+    unsigned selector = 0xcc01, inventory = 0x4a583, dialog = 0x40013;
+    unsigned count = 0;
+    auto insert = [&](unsigned& flags, bool target) {
+        applyShow(flags, 1, 0, true, target, true);
+        count += flags & pauseBit;
+        flags |= onStackBit;
+    };
+    auto remove = [&](unsigned& flags, bool owned = true) {
+        count -= flags & pauseBit;
+        flags &= ~onStackBit;
+        if (closeAction(owned, true, false) == CloseAction::restoreCached) flags |= pauseBit;
+    };
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        insert(selector, true); check(count == 0, "selector");
+        insert(inventory, true); check(count == 0, "overlap");
+        remove(selector); check(count == 0, "inventory without selector");
+        insert(dialog, false); check(count == 1, "unrelated modal still pauses");
+        remove(dialog, false); check(count == 0, "modal closed");
+        remove(inventory); check(count == 0 && (inventory & pauseBit) && (selector & pauseBit), "return to world and restore cache");
+    }
+    insert(selector,true); remove(selector); check(count == 0, "cancel selector without a child");
+    unsigned magicFlags = 0x4a48b;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        insert(selector, true);
+        insert(magicFlags, true);
+        check(count == 0 && !(magicFlags & pauseBit), "selector-to-magic overlap");
+        remove(selector);
+        check(count == 0 && (magicFlags & onStackBit), "magic survives selector close");
+        remove(magicFlags);
+        check(count == 0 && (magicFlags & pauseBit), "magic closes to world and restores cached flag");
+    }
+    std::printf("%u policy and handoff checks passed\n", checks);
+}
+
