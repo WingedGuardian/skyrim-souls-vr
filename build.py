@@ -27,7 +27,7 @@ TRIPLET = 'x64-windows-static-md'
 PACKAGES = ['spdlog', 'fmt', 'directxtk', 'directxmath', 'rapidcsv', 'simpleini']
 SYSTEM_LIBS = ['kernel32.lib', 'advapi32.lib', 'bcrypt.lib', 'd3d11.lib', 'd3dcompiler.lib', 'dbghelp.lib',
                'dxgi.lib', 'ole32.lib', 'user32.lib', 'version.lib', 'shell32.lib']
-DLL_UNITS = ['controller_menus', 'plugin', 'native', 'inventory_runtime', 'owned_inventory_close']  # 1.0 link order
+DLL_UNITS = ['controller_menus', 'plugin', 'native', 'inventory_runtime', 'owned_inventory_close', 'skyui_gate']
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 LOADER_CASES = [  # (label, ini text, plugin loads, expected pools)
     ('off', '[General]\nControllerMenus=0\n', True, 0),
@@ -38,6 +38,9 @@ LOADER_CASES = [  # (label, ini text, plugin loads, expected pools)
     ('old', '[General]\nInventoryUnpause=1\nRelocateNormalPhase=1\n', True, 1),
     ('mixed', '[General]\nControllerMenus=1\nRelocateNormalPhase=1\n', False, 0),
     ('invalid', '[General]\nControllerMenus=yes\n', False, 0),
+    ('gate-on', '[General]\nControllerMenus=1\nMagicUnpause=1\nSkyUIControllerGate=1\n', True, 1),
+    ('gate-off', '[General]\nControllerMenus=1\nMagicUnpause=1\nSkyUIControllerGate=0\n', True, 1),
+    ('gate-invalid', '[General]\nControllerMenus=1\nSkyUIControllerGate=on\n', False, 0),
 ]
 
 
@@ -135,6 +138,9 @@ def main():
     run('compile-menu_policy_tests', 'cl.exe', '/nologo', '/std:c++20', '/W4', '/WX', '/EHsc', f'/I{SRC}',
         f'/Fe{OUT / "menu_policy_tests.exe"}', f'/Fo{OUT / "menu_policy_tests.obj"}', TESTS / 'menu_policy_tests.cpp')
     tests['menu_policy'] = run('run-menu_policy_tests', OUT / 'menu_policy_tests.exe').strip()
+    run('compile-skyui_gate_tests', 'cl.exe', '/nologo', '/std:c++20', '/W4', '/WX', '/EHsc', f'/I{SRC}',
+        f'/Fe{OUT / "skyui_gate_tests.exe"}', f'/Fo{OUT / "skyui_gate_tests.obj"}', TESTS / 'skyui_gate_tests.cpp')
+    tests['skyui_gate'] = run('run-skyui_gate_tests', OUT / 'skyui_gate_tests.exe').strip()
 
     # Loader configuration cases: the real DLL is loaded by a host process with each INI.
     ini = dll.with_suffix('.ini')

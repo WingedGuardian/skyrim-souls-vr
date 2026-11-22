@@ -10,9 +10,20 @@ stock and logs why.
 ## Status
 
 Pre-release. Selector, Inventory and Magic stay unpaused in headset play, including repeated
-Magic → Inventory switching. **Known issue:** with SkyUI VR, a crash can occur when a menu is open
-while another mod reads controller state during the player update (for example TrueWield VR). SkyUI VR
-then calls into its menu from a game worker thread. A fix is in progress and is required before release.
+Magic → Inventory switching.
+
+### SkyUI VR controller gate
+
+SkyUI VR passes every controller poll straight into its menu script, on whichever thread made the poll.
+Mods that read controller state during the player update (for example TrueWield VR) poll from a game
+worker thread. With paused menus that never overlaps an open menu. With unpaused menus it does, and the
+menu script then runs on two threads at once, which can crash.
+
+The plugin therefore re-registers SkyUI VR's controller callback with SkyrimVRTools behind a gate. Polls
+from the main thread reach SkyUI unchanged. Polls from other threads are delivered on the main thread
+through the SKSE UI task, newest state only. No SkyUI file is replaced and no SkyUI code is patched. The
+gate only acts on the SkyUI VR 1.2.2 DLL (checked by file hash and callback bytes); with any other SkyUI
+build it leaves SkyUI alone and says so in `SkyrimSoulsVR-skyui-gate.log`.
 
 ## Install
 
@@ -25,10 +36,12 @@ Requires SKSEVR 2.0.12 and VR Address Library.
 [General]
 ControllerMenus=1   ; selector + Inventory unpaused (0 = plugin does nothing)
 MagicUnpause=1      ; Magic unpaused too (requires ControllerMenus=1)
+SkyUIControllerGate=1 ; SkyUI VR controller gate (default 1; only set 0 to diagnose)
 ```
 
-Any other value is refused and the plugin stays inactive rather than guessing. The log is
-`Documents/My Games/Skyrim VR/SKSE/SkyrimSoulsVR-controller-menus.log`.
+Any other value is refused and the plugin stays inactive rather than guessing. Logs are in
+`Documents/My Games/Skyrim VR/SKSE/`: `SkyrimSoulsVR-controller-menus.log` and
+`SkyrimSoulsVR-skyui-gate.log` (the gate logs poll counts by thread every 30 s while polls arrive).
 
 ## Building
 
@@ -52,6 +65,11 @@ patch-slot, and eight loader-configuration cases against the built DLL. It never
 
 ## License and credits
 
-GPL-3.0 (see `LICENSE`). This plugin links CommonLibSSE-NG (GPL-3.0-or-later). It follows the idea of
-[Skyrim Souls RE](https://github.com/Vermunds/SkyrimSoulsRE) by Vermunds (GPL-3.0), the unpaused-menus mod
-for Skyrim SE/AE. Uses spdlog, fmt, DirectXTK, rapidcsv and SimpleIni under their own licenses.
+GPL-3.0 (see `LICENSE`). This plugin links CommonLibSSE-NG (GPL-3.0-or-later).
+
+Skyrim Souls VR was developed with [Skyrim Souls RE](https://github.com/Vermunds/SkyrimSoulsRE) by Vermunds
+(GPL-3.0, the unpaused-menus mod for Skyrim SE/AE) as a design reference. Its source and behaviour guided
+what to build; the VR implementation is independent. Thanks to Vermunds and SniffleMan for that work, and to
+the SkyUI VR and SkyrimVRTools authors, whose public callback API the controller gate uses.
+
+Uses spdlog, fmt, DirectXTK, rapidcsv and SimpleIni under their own licenses.
