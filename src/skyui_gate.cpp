@@ -6,12 +6,16 @@
 // menus that job does not overlap an open menu; with unpaused menus it does, and SkyUI then runs
 // ActionScript on the job thread while the main thread advances the same movie.
 //
-// The gate replaces SkyUI's registration with SkyrimVRTools (public Unregister/Register API; no
-// code bytes are patched). Main-thread polls reach SkyUI unchanged. Polls from other threads are
-// copied, coalesced per controller and delivered on the SKSE UI task, so SkyUI only ever runs on
-// the main thread. Packets SkyUI already saw are never replayed out of order.
+// The gate replaces SkyUI's registration with SkyrimVRTools (public Register/Unregister API; no
+// code bytes are patched). SkyrimVRTools keeps callbacks in a set keyed by function pointer
+// (find-then-insert / find-then-erase, no lock), so the swap is done at SKSE kPostLoad, before
+// any game thread polls controllers, as SkyUI's own registration is.
 //
-// It only acts on the exact SkyUI VR 1.2.2 DLL (file SHA-256 below, plus the callback entry bytes);
+// Main-thread polls reach SkyUI unchanged. Polls from other threads are copied per device and
+// delivered on the SKSE UI task, so SkyUI only runs on the main thread; a copy the main thread has
+// since overtaken is dropped (skyui_gate_policy.hpp).
+//
+// It only acts on the exact SkyUI VR 1.2.2 DLL (file SHA-256 plus the callback entry bytes);
 // anything else is left untouched and logged.
 #include <SKSE/Impl/PCH.h>
 #include <SKSE/SKSE.h>
@@ -20,6 +24,7 @@
 #include <openvr.h>
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -27,6 +32,11 @@
 
 namespace skyuiGate {
 namespace {
+// SkyUI was built against OpenVR 1.0.12; the copy and hand-off assume the same layout.
+static_assert(sizeof(vr::VRControllerState_t) == 64);
+static_assert(offsetof(vr::VRControllerState_t, ulButtonPressed) == 8);
+static_assert(offsetof(vr::VRControllerState_t, rAxis) == 24);
+
 using Callback = bool (*)(vr::TrackedDeviceIndex_t, const vr::VRControllerState_t*, std::uint32_t,
                           vr::VRControllerState_t*);
 using PosesCallback = void (*)();
@@ -54,17 +64,18 @@ constexpr std::array<unsigned char, 32> skyuiSha256 = {
 struct Slot {
     SRWLOCK lock = SRWLOCK_INIT;
     std::atomic<bool> fresh{};
-    std::uint32_t size{};
+    std::uint32_t size{}, epoch{};
     vr::VRControllerState_t state{};
 };
 
 Callback skyui{};
 DWORD mainThread{};
 std::array<Slot, maxDevices> slots;
-std::array<Delivered, maxDevices> delivered;  // main thread only
+std::array<std::atomic<std::uint32_t>, maxDevices> epochs{};  // bumped by the main thread
 std::atomic<bool> queued{};
+std::atomic<bool> wrongThreadLogged{};
 std::atomic<std::uint64_t> mainCalls{}, otherCalls{}, deferred{}, superseded{}, refused{}, wrongThread{};
-std::uint64_t lastSummary{}, summarizedCalls{};
+std::uint64_t lastSummary{}, summarizedCalls{};  // main thread only
 HANDLE logHandle = INVALID_HANDLE_VALUE;
 
 void record(const char* line) noexcept {
@@ -73,7 +84,7 @@ void record(const char* line) noexcept {
     WriteFile(logHandle, line, static_cast<DWORD>(std::strlen(line)), &written, nullptr);
 }
 
-void summarize() noexcept {  // main thread
+void summarize() noexcept {  // main thread only
     const auto now = GetTickCount64();
     if (now - lastSummary < 30000) return;
     lastSummary = now;
@@ -91,30 +102,33 @@ void summarize() noexcept {  // main thread
 }
 
 void drain() noexcept {  // SKSE UI task
-    queued.store(false, std::memory_order_release);
+    // seq_cst exchange orders this clear before the fresh loads below (pairs with gate()).
+    queued.exchange(false, std::memory_order_seq_cst);
     if (GetCurrentThreadId() != mainThread) {
         ++wrongThread;
+        if (!wrongThreadLogged.exchange(true)) record("SKSE UI task ran off the main thread; other-thread polls are dropped\n");
         return;
     }
     for (std::uint32_t i = 0; i < maxDevices; ++i) {
         auto& slot = slots[i];
-        if (!slot.fresh.load(std::memory_order_acquire)) continue;
+        if (!slot.fresh.load(std::memory_order_seq_cst)) continue;
         vr::VRControllerState_t copy{};
-        std::uint32_t size{};
+        std::uint32_t size{}, epoch{};
         AcquireSRWLockExclusive(&slot.lock);
         copy = slot.state;
         size = slot.size;
+        epoch = slot.epoch;
         slot.fresh.store(false, std::memory_order_relaxed);
         ReleaseSRWLockExclusive(&slot.lock);
-        if (!deliverDeferred(delivered[i], copy.unPacketNum)) {
+        if (!deliverDeferred(epoch, epochs[i].load(std::memory_order_acquire))) {
             ++superseded;
             continue;
         }
-        markDelivered(delivered[i], copy.unPacketNum);
         ++deferred;
         auto out = copy;
         skyui(i, &copy, size, &out);
     }
+    summarize();
 }
 
 bool gate(vr::TrackedDeviceIndex_t index, const vr::VRControllerState_t* state, std::uint32_t size,
@@ -122,28 +136,25 @@ bool gate(vr::TrackedDeviceIndex_t index, const vr::VRControllerState_t* state, 
     if (!state) return true;
     if (GetCurrentThreadId() == mainThread) {
         ++mainCalls;
-        if (!trackedDevice(index)) return skyui(index, state, size, output);
-        if (deliverDirect(delivered[index], state->unPacketNum)) {
-            markDelivered(delivered[index], state->unPacketNum);
-            skyui(index, state, size, output);
-        } else {
-            ++superseded;
-        }
+        if (trackedDevice(index)) epochs[index].fetch_add(1, std::memory_order_acq_rel);  // before delivery
+        skyui(index, state, size, output);
         summarize();
         return true;
     }
     ++otherCalls;
-    if (!trackedDevice(index) || size < sizeof(std::uint32_t) || size > sizeof(vr::VRControllerState_t)) {
+    if (!trackedDevice(index) || !copyableSize(size, sizeof(vr::VRControllerState_t))) {
         ++refused;
         return true;
     }
     auto& slot = slots[index];
     AcquireSRWLockExclusive(&slot.lock);
+    slot.state = {};
     std::memcpy(&slot.state, state, size);
     slot.size = size;
-    slot.fresh.store(true, std::memory_order_release);
+    slot.epoch = epochs[index].load(std::memory_order_acquire);
+    slot.fresh.store(true, std::memory_order_seq_cst);
     ReleaseSRWLockExclusive(&slot.lock);
-    if (!queued.exchange(true, std::memory_order_acq_rel)) {
+    if (!queued.exchange(true, std::memory_order_seq_cst)) {
         const auto* tasks = SKSE::GetTaskInterface();
         bool added = false;
         if (tasks) {
@@ -152,7 +163,7 @@ bool gate(vr::TrackedDeviceIndex_t index, const vr::VRControllerState_t* state, 
                 added = true;
             } catch (...) {}
         }
-        if (!added) queued.store(false, std::memory_order_release);
+        if (!added) queued.store(false, std::memory_order_seq_cst);
     }
     return true;
 }
@@ -161,8 +172,8 @@ bool fileMatches(HMODULE module) noexcept {
     std::array<wchar_t, 1024> path{};
     const auto length = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
     if (!length || length >= path.size()) return false;
-    const HANDLE file = CreateFileW(path.data(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+    const HANDLE file = CreateFileW(path.data(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
     LARGE_INTEGER size{};
     std::vector<unsigned char> bytes;
@@ -222,8 +233,10 @@ void install(unsigned long mainThreadId) noexcept {
     }
     skyui = reinterpret_cast<Callback>(base + callbackRva);
     mainThread = mainThreadId;
-    manager->UnregisterControllerStateCB(skyui);
+    // Register first: if anything went wrong between the two calls SkyUI would see a poll twice,
+    // never miss one.
     manager->RegisterControllerStateCB(&gate);
+    manager->UnregisterControllerStateCB(skyui);
     record("Installed SkyUI VR controller gate: polls from other threads reach SkyUI on the UI task\n");
 }
 }  // namespace skyuiGate
