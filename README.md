@@ -19,9 +19,10 @@ Mods that read controller state during the player update (for example TrueWield 
 worker thread. With paused menus that never overlaps an open menu. With unpaused menus it does, and the
 menu script then runs on two threads at once, which can crash.
 
-The plugin therefore re-registers SkyUI VR's controller callback with SkyrimVRTools behind a gate. Polls
-from the main thread reach SkyUI unchanged. Polls from other threads are delivered on the main thread
-through the SKSE UI task, newest state only. No SkyUI file is replaced and no SkyUI code is patched. The
+The plugin therefore re-registers SkyUI VR's controller callback with SkyrimVRTools behind a gate. Every
+poll, from any thread, is delivered to SkyUI from the SKSE UI task, newest state per controller, so SkyUI's
+menu script runs only where SKSE runs UI work. The swap is verified at startup; if it did not happen
+exactly, SkyUI is restored to stock. No SkyUI file is replaced and no SkyUI code is patched. The
 gate only acts on the SkyUI VR 1.2.2 DLL (checked by file hash and callback bytes); with any other SkyUI
 build it leaves SkyUI alone and says so in `SkyrimSoulsVR-skyui-gate.log`.
 
@@ -41,7 +42,7 @@ SkyUIControllerGate=1 ; SkyUI VR controller gate (default 1; only set 0 to diagn
 
 Any other value is refused and the plugin stays inactive rather than guessing. Logs are in
 `Documents/My Games/Skyrim VR/SKSE/`: `SkyrimSoulsVR-controller-menus.log` and
-`SkyrimSoulsVR-skyui-gate.log` (the gate logs poll counts by thread every 30 s while polls arrive).
+`SkyrimSoulsVR-skyui-gate.log` (the gate logs poll and delivery counts, and whether deliveries held the engine's UI locks, every 30 s).
 
 ## Building
 

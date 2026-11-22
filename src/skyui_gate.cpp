@@ -4,16 +4,18 @@
 // Scaleform ActionScript, on whatever thread made the poll. Mods that read controller state during
 // the player update (for example TrueWield VR) poll from a game job thread. With stock paused
 // menus that job does not overlap an open menu; with unpaused menus it does, and SkyUI then runs
-// ActionScript on the job thread while the main thread advances the same movie.
+// ActionScript on that thread while the UI (itself processed on Skyrim VR's job threads) advances
+// the same movie. Measured in headset play: ~96% of polls SkyUI receives come from such threads.
 //
 // The gate replaces SkyUI's registration with SkyrimVRTools (public Register/Unregister API; no
 // code bytes are patched). SkyrimVRTools keeps callbacks in a set keyed by function pointer
 // (find-then-insert / find-then-erase, no lock), so the swap is done at SKSE kPostLoad, before
 // any game thread polls controllers, as SkyUI's own registration is.
 //
-// Main-thread polls reach SkyUI unchanged. Polls from other threads are copied per device and
-// delivered on the SKSE UI task, so SkyUI only runs on the main thread; a copy the main thread has
-// since overtaken is dropped (skyui_gate_policy.hpp).
+// Every poll, from any thread, is copied into a per-device slot and delivered to SkyUI from the
+// SKSE UI task (newest state per device), so SkyUI's script runs only where SKSE runs UI work.
+// Each delivery records whether the delivering thread owns the engine's UI locks, so the log shows
+// whether that serialization actually holds.
 //
 // It only acts on the exact SkyUI VR 1.2.2 DLL (file SHA-256 plus the callback entry bytes);
 // anything else is left untouched and logged.
@@ -64,19 +66,41 @@ constexpr std::array<unsigned char, 32> skyuiSha256 = {
 struct Slot {
     SRWLOCK lock = SRWLOCK_INIT;
     std::atomic<bool> fresh{};
-    std::uint32_t size{}, epoch{};
+    std::uint32_t size{};
     vr::VRControllerState_t state{};
 };
 
+// Skyrim VR 1.4.15 UI ownership, as read by controller_menus.cpp: the outer critical section and
+// the UI singleton's {owner thread, depth} pair at UI+0x158.
+constexpr std::uintptr_t uiCriticalSectionRva = 0x318B978, uiSingletonRva = 0x1F83200, uiLockOffset = 0x158;
+
 Callback skyui{};
-DWORD mainThread{};
+DWORD startupThread{};
+std::uintptr_t engine{};  // set only for the exact Skyrim VR 1.4.15 image
 std::array<Slot, maxDevices> slots;
-std::array<std::atomic<std::uint32_t>, maxDevices> epochs{};  // bumped by the main thread
 std::atomic<bool> queued{};
-std::atomic<bool> wrongThreadLogged{};
-std::atomic<std::uint64_t> mainCalls{}, otherCalls{}, deferred{}, superseded{}, refused{}, wrongThread{};
-std::uint64_t lastSummary{}, summarizedCalls{};  // main thread only
+std::atomic<std::uint64_t> startupPolls{}, otherPolls{}, refused{}, tasks{}, delivered{}, owned{}, unowned{};
+std::atomic<std::uint64_t> lastSummary{}, summarizedPolls{};
 HANDLE logHandle = INVALID_HANDLE_VALUE;
+
+bool expectedEngine(std::uintptr_t base) noexcept {
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x800) return false;
+    const auto* pe = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    return pe->Signature == IMAGE_NT_SIGNATURE && pe->FileHeader.Machine == IMAGE_FILE_MACHINE_AMD64 &&
+           pe->FileHeader.TimeDateStamp == 1525340832 && pe->OptionalHeader.SizeOfImage == 60133376;
+}
+
+bool deliveringThreadOwnsUi() noexcept {
+    if (!engine) return false;
+    const auto thread = GetCurrentThreadId();
+    const auto* cs = reinterpret_cast<const volatile CRITICAL_SECTION*>(engine + uiCriticalSectionRva);
+    const auto ui = *reinterpret_cast<const volatile std::uintptr_t*>(engine + uiSingletonRva);
+    if (!ui) return false;
+    const auto* lock = reinterpret_cast<const volatile std::uint32_t*>(ui + uiLockOffset);
+    return ownsUi(thread, static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(cs->OwningThread)),
+                  cs->RecursionCount, lock[0], lock[1]);
+}
 
 void record(const char* line) noexcept {
     if (logHandle == INVALID_HANDLE_VALUE) return;
@@ -84,47 +108,41 @@ void record(const char* line) noexcept {
     WriteFile(logHandle, line, static_cast<DWORD>(std::strlen(line)), &written, nullptr);
 }
 
-void summarize() noexcept {  // main thread only
+void summarize() noexcept {  // from the UI task
     const auto now = GetTickCount64();
-    if (now - lastSummary < 30000) return;
-    lastSummary = now;
-    const auto total = mainCalls.load() + otherCalls.load();
-    if (total == summarizedCalls) return;
-    summarizedCalls = total;
+    if (now - lastSummary.load() < 30000) return;
+    lastSummary.store(now);
+    const auto polls = startupPolls.load() + otherPolls.load();
+    if (polls == summarizedPolls.load()) return;
+    summarizedPolls.store(polls);
     char line[256];
     std::snprintf(line, sizeof(line),
-                  "polls main=%llu other=%llu; other-thread delivered on UI task=%llu, superseded=%llu, "
-                  "refused=%llu, task off main thread=%llu\n",
-                  static_cast<unsigned long long>(mainCalls.load()), static_cast<unsigned long long>(otherCalls.load()),
-                  static_cast<unsigned long long>(deferred.load()), static_cast<unsigned long long>(superseded.load()),
-                  static_cast<unsigned long long>(refused.load()), static_cast<unsigned long long>(wrongThread.load()));
+                  "polls startup-thread=%llu other=%llu refused=%llu; UI tasks=%llu delivered=%llu "
+                  "(UI locks owned=%llu, not owned=%llu)\n",
+                  static_cast<unsigned long long>(startupPolls.load()), static_cast<unsigned long long>(otherPolls.load()),
+                  static_cast<unsigned long long>(refused.load()), static_cast<unsigned long long>(tasks.load()),
+                  static_cast<unsigned long long>(delivered.load()), static_cast<unsigned long long>(owned.load()),
+                  static_cast<unsigned long long>(unowned.load()));
     record(line);
 }
 
 void drain() noexcept {  // SKSE UI task
     // seq_cst exchange orders this clear before the fresh loads below (pairs with gate()).
     queued.exchange(false, std::memory_order_seq_cst);
-    if (GetCurrentThreadId() != mainThread) {
-        ++wrongThread;
-        if (!wrongThreadLogged.exchange(true)) record("SKSE UI task ran off the main thread; other-thread polls are dropped\n");
-        return;
-    }
+    ++tasks;
+    const bool ownsLocks = deliveringThreadOwnsUi();
     for (std::uint32_t i = 0; i < maxDevices; ++i) {
         auto& slot = slots[i];
         if (!slot.fresh.load(std::memory_order_seq_cst)) continue;
         vr::VRControllerState_t copy{};
-        std::uint32_t size{}, epoch{};
+        std::uint32_t size{};
         AcquireSRWLockExclusive(&slot.lock);
         copy = slot.state;
         size = slot.size;
-        epoch = slot.epoch;
         slot.fresh.store(false, std::memory_order_relaxed);
         ReleaseSRWLockExclusive(&slot.lock);
-        if (!deliverDeferred(epoch, epochs[i].load(std::memory_order_acquire))) {
-            ++superseded;
-            continue;
-        }
-        ++deferred;
+        ++delivered;
+        ++(ownsLocks ? owned : unowned);
         auto out = copy;
         skyui(i, &copy, size, &out);
     }
@@ -132,16 +150,9 @@ void drain() noexcept {  // SKSE UI task
 }
 
 bool gate(vr::TrackedDeviceIndex_t index, const vr::VRControllerState_t* state, std::uint32_t size,
-          vr::VRControllerState_t* output) {
+          vr::VRControllerState_t*) {
     if (!state) return true;
-    if (GetCurrentThreadId() == mainThread) {
-        ++mainCalls;
-        if (trackedDevice(index)) epochs[index].fetch_add(1, std::memory_order_acq_rel);  // before delivery
-        skyui(index, state, size, output);
-        summarize();
-        return true;
-    }
-    ++otherCalls;
+    ++(GetCurrentThreadId() == startupThread ? startupPolls : otherPolls);
     if (!trackedDevice(index) || !copyableSize(size, sizeof(vr::VRControllerState_t))) {
         ++refused;
         return true;
@@ -151,15 +162,14 @@ bool gate(vr::TrackedDeviceIndex_t index, const vr::VRControllerState_t* state, 
     slot.state = {};
     std::memcpy(&slot.state, state, size);
     slot.size = size;
-    slot.epoch = epochs[index].load(std::memory_order_acquire);
     slot.fresh.store(true, std::memory_order_seq_cst);
     ReleaseSRWLockExclusive(&slot.lock);
     if (!queued.exchange(true, std::memory_order_seq_cst)) {
-        const auto* tasks = SKSE::GetTaskInterface();
+        const auto* taskInterface = SKSE::GetTaskInterface();
         bool added = false;
-        if (tasks) {
+        if (taskInterface) {
             try {
-                tasks->AddUITask([] { drain(); });
+                taskInterface->AddUITask([] { drain(); });
                 added = true;
             } catch (...) {}
         }
@@ -264,7 +274,9 @@ void install(unsigned long mainThreadId) noexcept {
         return;
     }
     skyui = reinterpret_cast<Callback>(base + callbackRva);
-    mainThread = mainThreadId;
+    startupThread = mainThreadId;
+    if (const auto image = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)); image && expectedEngine(image))
+        engine = image;
     const bool verifiable = fileMatches(tools, vrToolsSha256);
     const auto check = [&](Callback cb) { return verifiable ? membershipRaw(manager, cb) : Member::unknown; };
     const auto before = check(skyui);
@@ -283,8 +295,8 @@ void install(unsigned long mainThreadId) noexcept {
     }
     const auto skyuiAfter = check(skyui), gateAfter = check(&gate);
     if (skyuiAfter == Member::absent && gateAfter == Member::present) {
-        record("Installed SkyUI VR controller gate; verified SkyUI's own callback removed and the gate "
-               "registered\n");
+        record("Installed SkyUI VR controller gate (all polls via the UI task); verified SkyUI's own callback "
+               "removed and the gate registered\n");
         return;
     }
     // Anything else: put SkyUI back exactly as it was and take the gate out.

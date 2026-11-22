@@ -13,8 +13,11 @@ import build  # noqa: E402
 
 WORK = REPO / 'build' / 'mutants'
 MUTANTS = {
-    'deferred ignores epoch': ('return epochAtCopy == epochNow;', 'return true;'),
-    'deferred never delivers': ('return epochAtCopy == epochNow;', 'return false;'),
+    'ownership ignores critical section owner': ('csOwner == thread && ', ''),
+    'ownership ignores critical section depth': ('csDepth > 0 && ', ''),
+    'ownership ignores UI lock owner': ('uiOwner == thread && ', ''),
+    'ownership ignores UI lock depth': (' && uiDepth != 0', ''),
+    'ownership accepts thread 0': ('thread != 0 && ', ''),
     'device bound off by one': ('index < maxDevices', 'index <= maxDevices'),
     'size floor dropped': ('size >= sizeof(std::uint32_t) && ', ''),
     'size ceiling off by one': ('size <= slotSize', 'size <= slotSize + 1'),
