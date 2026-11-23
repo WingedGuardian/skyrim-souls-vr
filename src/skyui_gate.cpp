@@ -263,7 +263,9 @@ void install(unsigned long startupThreadId) noexcept {
     try {
         if (auto dir = SKSE::log::log_directory()) {
             const auto path = *dir / L"SkyrimSoulsVR-skyui-gate.log";
-            DeleteFileW(path.c_str());
+            // Keep the last session's log (its counts matter after a crash); delete only if it can't be kept.
+            const auto previous = *dir / L"SkyrimSoulsVR-skyui-gate.previous.log";
+            if (!MoveFileExW(path.c_str(), previous.c_str(), MOVEFILE_REPLACE_EXISTING)) DeleteFileW(path.c_str());
             logHandle = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
                                     FILE_ATTRIBUTE_NORMAL, nullptr);
         }

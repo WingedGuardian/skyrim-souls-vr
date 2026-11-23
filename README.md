@@ -44,7 +44,8 @@ SkyUIControllerGate=1 ; SkyUI VR controller gate (default 1; only set 0 to diagn
 
 Any other value is refused and the plugin stays inactive rather than guessing. Logs are in
 `Documents/My Games/Skyrim VR/SKSE/`: `SkyrimSoulsVR-controller-menus.log` and
-`SkyrimSoulsVR-skyui-gate.log` (the gate logs poll and delivery counts, and whether deliveries held the engine's UI locks, every 30 s).
+`SkyrimSoulsVR-skyui-gate.log` (the gate logs poll and delivery counts, and whether deliveries held the engine's UI locks, every 30 s; the previous session's copy is kept as
+`SkyrimSoulsVR-skyui-gate.previous.log`).
 
 ## Building
 
