@@ -6,6 +6,7 @@
 #include <RE/M/MenuOpenCloseEvent.h>
 #include <Windows.h>
 #include <intrin.h>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <limits>
@@ -264,6 +265,35 @@ bool expectedImage(std::uintptr_t base) noexcept {
     return pe->Signature == IMAGE_NT_SIGNATURE && pe->FileHeader.Machine == IMAGE_FILE_MACHINE_AMD64 &&
            pe->FileHeader.TimeDateStamp == 1525340832 && pe->OptionalHeader.SizeOfImage == 60133376;
 }
+
+// What the header check saw, for the log (SEH: never fault while describing an odd image).
+std::array<char, 96> headerSummary(std::uintptr_t base) noexcept {
+    std::array<char, 96> text{};
+    unsigned long stamp{}, size{}, offset{};
+    bool read = false;
+    __try {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        offset = static_cast<unsigned long>(dos->e_lfanew);
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 && dos->e_lfanew <= 0x800) {
+            const auto* pe = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+            stamp = pe->FileHeader.TimeDateStamp;
+            size = pe->OptionalHeader.SizeOfImage;
+            read = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    if (read) std::snprintf(text.data(), text.size(), "TimeDateStamp %lu, SizeOfImage %lu", stamp, size);
+    else std::snprintf(text.data(), text.size(), "header unreadable, e_lfanew %lu", offset);
+    return text;
+}
+
+// The engine contract compares actual code bytes; SEH keeps an unexpected image from faulting here.
+bool rangeMatches(std::uintptr_t address, const unsigned char* bytes, std::size_t size) noexcept {
+    __try {
+        return std::memcmp(reinterpret_cast<const void*>(address), bytes, size) == 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
 }
 
 void install(bool unpauseMagic) noexcept {
@@ -275,12 +305,20 @@ void install(bool unpauseMagic) noexcept {
         }
     } catch (...) {}
     image = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
-    if (!image || !expectedImage(image)) {
-        record("Not the Skyrim VR 1.4.15 executable this plugin knows; controller menus inactive\n");
+    if (!image) {
+        record("Executable module unavailable; controller menus inactive\n");
         return;
     }
+    // The header check is informational: the byte-for-byte engine contract below is what decides.
+    if (!expectedImage(image)) {
+        char line[192]{};
+        std::snprintf(line, sizeof(line),
+                      "Executable header is not the expected Skyrim VR 1.4.15 one (%s); checking the engine code itself\n",
+                      headerSummary(image).data());
+        record(line);
+    }
     for (const auto& range : engineRanges) {
-        if (std::memcmp(reinterpret_cast<const void*>(image + range.rva), range.bytes.data(), range.bytes.size())) {
+        if (!rangeMatches(image + range.rva, range.bytes.data(), range.bytes.size())) {
             record("Stock engine contract differs; controller menus inactive\n");
             return;
         }
