@@ -6,10 +6,10 @@
 #include "native_phase.hpp"
 
 namespace soulsInventory::native {void configureInventory(bool enabled) noexcept;}
-namespace controllerMenus {void install(bool unpauseMagic) noexcept;}
-namespace skyuiGate {void install(unsigned long startupThreadId) noexcept;}
+namespace controllerMenus {void install(bool unpauseMagic) noexcept; bool isActive() noexcept;}
+namespace skyuiGate {bool install(unsigned long startupThreadId) noexcept; void warnPlayer() noexcept;}
 namespace soulsLoader {namespace {
-bool useControllerMenus{}, magicUnpause{}, skyuiControllerGate{};
+bool useControllerMenus{}, magicUnpause{}, skyuiControllerGate{}, gateWarning{};
 unsigned long startupThreadId{};
 bool observeNormalPhase{},inventoryUnpause{};
 static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
@@ -31,8 +31,13 @@ bool pointerPrefix(const SKSE::LoadInterface* api) noexcept {
 }
 void message(SKSE::MessagingInterface::Message* msg) noexcept {
     if(!msg || !msg->sender || std::strcmp(msg->sender,"SKSE")){++ignored;return;}
-    if (useControllerMenus && skyuiControllerGate && msg->type == SKSE::MessagingInterface::kPostLoad) skyuiGate::install(startupThreadId);
-    if (useControllerMenus && msg->type == SKSE::MessagingInterface::kDataLoaded) controllerMenus::install(magicUnpause);
+    if (useControllerMenus && skyuiControllerGate && msg->type == SKSE::MessagingInterface::kPostLoad)
+        gateWarning = skyuiGate::install(startupThreadId);
+    if (useControllerMenus && msg->type == SKSE::MessagingInterface::kDataLoaded) {
+        controllerMenus::install(magicUnpause);
+        // SkyUI VR is loaded but the gate could not install, and the menus are unpaused: tell the player.
+        if (gateWarning && controllerMenus::isActive()) skyuiGate::warnPlayer();
+    }
     soulsInventory::native::lifecycle(msg->type);
     unsigned bit{};
     switch(msg->type){
@@ -61,13 +66,19 @@ Why config(){
     if(std::memchr(bytes.data(),0,read))return Why::configValue;
     CSimpleIniA ini;
     if(ini.LoadData(bytes.data(),read)<0)return Why::configValue;
+#ifdef SOULS_EXPERIMENTAL_INVENTORY
+    // Experimental inventory runtime (not in release builds; release builds ignore these keys).
     const auto* value=ini.GetValue("General","GameplayEnabled","0");
-    if(!std::strcmp(value,"0")){
+    if(std::strcmp(value,"0"))return !std::strcmp(value,"1")?Why::unsupportedGameplay:Why::configValue;
+    {
         const auto* observe=ini.GetValue("General","RelocateNormalPhase","0");
         if(std::strcmp(observe,"0") && std::strcmp(observe,"1"))return Why::configValue;
         const auto* unpause=ini.GetValue("General","InventoryUnpause","0");
         if(std::strcmp(unpause,"0") && std::strcmp(unpause,"1"))return Why::configValue;
         observeNormalPhase=!std::strcmp(observe,"1");inventoryUnpause=!std::strcmp(unpause,"1");
+    }
+#endif
+    {
         const auto* controller = ini.GetValue("General","ControllerMenus","0");
         if(std::strcmp(controller,"0") && std::strcmp(controller,"1"))return Why::configValue;
         useControllerMenus=!std::strcmp(controller,"1");
@@ -79,18 +90,19 @@ Why config(){
         if(std::strcmp(gate,"0") && std::strcmp(gate,"1"))return Why::configValue;
         skyuiControllerGate=!std::strcmp(gate,"1");
         if(magicUnpause && !useControllerMenus)return Why::configValue;
+#ifdef SOULS_EXPERIMENTAL_INVENTORY
         if(useControllerMenus && (inventoryUnpause || observeNormalPhase))return Why::configValue;
         if(inventoryUnpause && !observeNormalPhase)return Why::configValue;
+#endif
         return Why::none;
     }
-    return !std::strcmp(value,"1")?Why::unsupportedGameplay:Why::configValue;
 }
 bool refuse(Why reason) noexcept {why=static_cast<std::uint32_t>(reason);phase=static_cast<std::uint32_t>(Phase::refused);return false;}
 }}
 extern "C" __declspec(dllexport) bool SKSEPlugin_Query(const SKSE::QueryInterface* api,SKSE::PluginInfo* info) noexcept {
     ++soulsLoader::queries;
     if(!info)return false;
-    info->infoVersion=SKSE::PluginInfo::kVersion;info->name="SkyrimSoulsVRInventory";info->version=1;
+    info->infoVersion=SKSE::PluginInfo::kVersion;info->name="SkyrimSoulsVRInventory";info->version=(1u<<24);  // 1.0.0
     return soulsLoader::valid(api)==soulsLoader::Why::none;
 }
 extern "C" __declspec(dllexport) bool SKSEPlugin_Load(const SKSE::LoadInterface* api) noexcept {

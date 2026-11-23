@@ -35,8 +35,11 @@ LOADER_CASES = [  # (label, ini text, plugin loads, expected pools)
     ('magic', '[General]\nControllerMenus=1\nMagicUnpause=1\n', True, 1),
     ('magic-without-controller', '[General]\nMagicUnpause=1\n', False, 0),
     ('invalid-magic', '[General]\nControllerMenus=1\nMagicUnpause=yes\n', False, 0),
-    ('old', '[General]\nInventoryUnpause=1\nRelocateNormalPhase=1\n', True, 1),
-    ('mixed', '[General]\nControllerMenus=1\nRelocateNormalPhase=1\n', False, 0),
+    # Release builds ignore the experimental inventory keys (compiled out).
+    ('experimental-keys-ignored', '[General]\nInventoryUnpause=1\nRelocateNormalPhase=1\nGameplayEnabled=1\n', True, 0),
+    ('experimental-with-controller', '[General]\nControllerMenus=1\nRelocateNormalPhase=1\n', True, 1),
+    # SimpleIni keeps a same-line comment in the value, so this is an invalid value.
+    ('inline-comment', '[General]\nControllerMenus=1 ; comment\n', False, 0),
     ('invalid', '[General]\nControllerMenus=yes\n', False, 0),
     ('gate-on', '[General]\nControllerMenus=1\nMagicUnpause=1\nSkyUIControllerGate=1\n', True, 1),
     ('gate-off', '[General]\nControllerMenus=1\nMagicUnpause=1\nSkyUIControllerGate=0\n', True, 1),
@@ -99,12 +102,12 @@ def main():
         raise SystemExit('missing vcpkg libraries: ' + ', '.join(k for k, v in libs.items() if v is None))
     OUT.mkdir(exist_ok=True)
 
-    cxx = ['/nologo', '/c', '/std:c++latest', '/O2', '/W4', '/WX', '/EHsc', '/MD', '/utf-8', '/Zc:tlsGuards',
+    cxx = ['/nologo', '/c', '/Brepro', '/std:c++latest', '/O2', '/W4', '/WX', '/EHsc', '/MD', '/utf-8', '/Zc:tlsGuards',
            '/Zc:preprocessor', '/Zc:__cplusplus', '/DENABLE_SKYRIM_VR=1', '/DNOMINMAX', '/DWINVER=0x0602',
            '/D_WIN32_WINNT=0x0602', '/DSPDLOG_COMPILED_LIB', '/DSPDLOG_FMT_EXTERNAL', f'/I{SRC}',
            f'/external:I{args.commonlib / "include"}', f'/external:I{args.commonlib / "extern/openvr/headers"}',
            *[f'/external:I{d}' for d in includes], '/external:W0']
-    link = ['/nologo', '/MACHINE:X64', '/INCREMENTAL:NO', str(args.commonlib_lib), *map(str, libs.values()), *SYSTEM_LIBS]
+    link = ['/nologo', '/Brepro', '/MACHINE:X64', '/INCREMENTAL:NO', str(args.commonlib_lib), *map(str, libs.values()), *SYSTEM_LIBS]
 
     def run(label, exe, *cmd):
         if not Path(str(exe)).is_absolute():
@@ -121,8 +124,10 @@ def main():
 
     for unit in DLL_UNITS:
         run(f'compile-{unit}', 'cl.exe', *cxx, f'/Fo{OUT / (unit + ".obj")}', SRC / f'{unit}.cpp')
+    run('rc-version', 'rc.exe', '/nologo', f'/fo{OUT / "version.res"}', SRC / 'version.rc')
     dll = OUT / 'SkyrimSoulsVRInventory.dll'
-    run('link-dll', 'link.exe', '/DLL', *link, f'/OUT:{dll}', *[OUT / f'{u}.obj' for u in DLL_UNITS])
+    run('link-dll', 'link.exe', '/DLL', *link, f'/OUT:{dll}', *[OUT / f'{u}.obj' for u in DLL_UNITS],
+        OUT / 'version.res')
 
     tests = {}
     # Native runtime tests (exercise the inventory runtime and owned-close objects of the DLL itself).

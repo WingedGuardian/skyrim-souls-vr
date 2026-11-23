@@ -5,8 +5,9 @@
 #include "owned_inventory_retirement.hpp"
 
 namespace soulsInventory::native {
-// Unwired product component. Nothing here clears a pause bit, enables gameplay,
-// supplies a drain fence, or qualifies the future factory/unpause caller.
+// Experimental inventory component, wired only by InventoryRuntime (not part of release builds'
+// configuration). Nothing here clears a pause bit, enables gameplay, supplies a drain fence, or
+// qualifies the factory/unpause caller.
 class OwnedInventoryClose final : public RE::BSTEventSink<RE::MenuOpenCloseEvent> {
 public:
     using Source=RE::BSTEventSource<RE::MenuOpenCloseEvent>;
@@ -53,7 +54,7 @@ public:
 private:
     // Narrow runtime friend: inspect held ownership; rollback staging moves
     // EXTRA refs to empty retired storage without dropping them. No other
-    // private mutation or bypass of the79 component is authorized.
+    // private mutation or bypass of this component is authorized.
     friend class InventoryRuntime;
     OwnedInventoryClose()=default;
     ~OwnedInventoryClose() override=default;

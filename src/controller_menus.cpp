@@ -268,14 +268,17 @@ bool expectedImage(std::uintptr_t base) noexcept {
 
 void install(bool unpauseMagic) noexcept {
     if (attempted.test_and_set()) return;
-    image = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
-    if (!image || !expectedImage(image)) return;
     try {
         if (auto dir = SKSE::log::log_directory()) {
             logHandle = CreateFileW((*dir / L"SkyrimSoulsVR-controller-menus.log").c_str(), GENERIC_WRITE,
                                     FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         }
     } catch (...) {}
+    image = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+    if (!image || !expectedImage(image)) {
+        record("Not the Skyrim VR 1.4.15 executable this plugin knows; controller menus inactive\n");
+        return;
+    }
     for (const auto& range : engineRanges) {
         if (std::memcmp(reinterpret_cast<const void*>(image + range.rva), range.bytes.data(), range.bytes.size())) {
             record("Stock engine contract differs; controller menus inactive\n");
@@ -311,5 +314,7 @@ void install(bool unpauseMagic) noexcept {
     if (unpauseMagic) record(magicInstalled ? "Enabled native MagicMenu Show and close\n" :
                                             "MagicMenu native contract or handler differs; Magic stays stock\n");
 }
+
+bool isActive() noexcept { return active.load(std::memory_order_acquire); }
 }
 

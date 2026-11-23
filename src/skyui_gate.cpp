@@ -30,9 +30,15 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#include <RE/M/Misc.h>
 #include "skyui_gate_policy.hpp"
 
 namespace skyuiGate {
+// Named (not lambdas in the anonymous namespace) so their RTTI names, stored in the DLL by
+// std::function, do not depend on the source path: the release DLL rebuilds byte-identically.
+struct DrainTask { void operator()() const noexcept; };
+struct WarningTask { void operator()() const noexcept; };
+
 namespace {
 // SkyUI was built against OpenVR 1.0.12; the copy and hand-off assume the same layout.
 static_assert(sizeof(vr::VRControllerState_t) == 64);
@@ -184,7 +190,7 @@ bool gate(vr::TrackedDeviceIndex_t index, const vr::VRControllerState_t* state, 
         bool added = false;
         if (taskInterface) {
             try {
-                taskInterface->AddUITask([] { drain(); });
+                taskInterface->AddUITask(DrainTask{});
                 added = true;
             } catch (...) {}
         }
@@ -255,11 +261,8 @@ bool fileMatches(HMODULE module, const std::array<unsigned char, 32>& expected) 
     BCryptCloseAlgorithmProvider(algorithm, 0);
     return ok && digest == expected;
 }
-}  // namespace
-
-void install(unsigned long startupThreadId) noexcept {
-    static std::atomic_flag attempted{};
-    if (attempted.test_and_set()) return;
+// Returns true only when the gate is registered and the swap verified.
+bool swap(unsigned long startupThreadId) noexcept {
     try {
         if (auto dir = SKSE::log::log_directory()) {
             const auto path = *dir / L"SkyrimSoulsVR-skyui-gate.log";
@@ -273,16 +276,16 @@ void install(unsigned long startupThreadId) noexcept {
     const HMODULE module = GetModuleHandleW(L"SkyUI-VR.dll");
     if (!module) {
         record("SkyUI VR is not loaded; gate not needed\n");
-        return;
+        return false;
     }
     if (!fileMatches(module, skyuiSha256)) {
         record("SkyUI-VR.dll is not the SkyUI VR 1.2.2 build this gate knows; SkyUI left unchanged\n");
-        return;
+        return false;
     }
     const auto base = reinterpret_cast<std::uintptr_t>(module);
     if (std::memcmp(reinterpret_cast<const void*>(base + callbackRva), callbackEntry, sizeof(callbackEntry))) {
         record("SkyUI controller callback differs in memory; SkyUI left unchanged\n");
-        return;
+        return false;
     }
     auto* registered = *reinterpret_cast<HookManager* const*>(base + hookMgrRva);
     const HMODULE tools = GetModuleHandleW(L"skyrimvrtools.dll");
@@ -290,7 +293,7 @@ void install(unsigned long startupThreadId) noexcept {
     HookManager* manager = get ? get() : nullptr;
     if (!registered || !manager || manager != registered) {
         record("SkyUI has no SkyrimVRTools controller registration; SkyUI left unchanged\n");
-        return;
+        return false;
     }
     skyui = reinterpret_cast<Callback>(base + callbackRva);
     startupThread = startupThreadId;
@@ -300,12 +303,12 @@ void install(unsigned long startupThreadId) noexcept {
     const auto check = [&](Callback cb) { return verifiable ? membershipRaw(manager, cb) : Member::unknown; };
     if (!verifiable) {
         record("Unknown SkyrimVRTools build: the callback swap cannot be verified; SkyUI left unchanged\n");
-        return;
+        return false;
     }
     const auto before = check(skyui);
     if (before != Member::present) {
         record("SkyrimVRTools callback list could not be read as expected; SkyUI left unchanged\n");
-        return;
+        return false;
     }
     // Register first so SkyUI is never left without input between the two calls; the check below
     // undoes the swap if it did not come out exactly as intended.
@@ -315,7 +318,7 @@ void install(unsigned long startupThreadId) noexcept {
     if (skyuiAfter == Member::absent && gateAfter == Member::present) {
         record("Installed SkyUI VR controller gate (all polls via the UI task); verified SkyUI's own callback "
                "removed and the gate registered\n");
-        return;
+        return true;
     }
     // Anything else: put SkyUI back exactly as it was and take the gate out.
     manager->RegisterControllerStateCB(skyui);
@@ -323,5 +326,42 @@ void install(unsigned long startupThreadId) noexcept {
     record(check(skyui) == Member::present && check(&gate) == Member::absent
                ? "SkyrimVRTools did not swap the callbacks as expected; SkyUI restored to stock\n"
                : "SkyrimVRTools did not swap the callbacks as expected and stock could not be confirmed\n");
+    return false;
 }
+
+}  // namespace
+
+void DrainTask::operator()() const noexcept { drain(); }
+
+void WarningTask::operator()() const noexcept {
+    try {
+        RE::DebugMessageBox(
+            "Skyrim Souls VR: SkyUI VR controller protection is off.\n\n"
+            "It needs SkyUI VR 1.2.2 and SkyrimVRTools 2.3-BETA. With other versions, the unpaused Magic "
+            "and Inventory menus can crash.\n\nDetails: SkyrimSoulsVR-skyui-gate.log in "
+            "Documents/My Games/Skyrim VR/SKSE.");
+        record("Warned the player in game that the gate is not installed\n");
+    } catch (...) {}
+}
+
+bool install(unsigned long startupThreadId) noexcept {
+    static std::atomic_flag attempted{};
+    if (attempted.test_and_set()) return false;
+    const bool installed = swap(startupThreadId);
+#ifdef SOULS_FORCE_GATE_WARNING  // test builds only: show the warning on a compatible install
+    (void)installed;
+    return true;
+#else
+    return !installed && GetModuleHandleW(L"SkyUI-VR.dll") != nullptr;
+#endif
+}
+
+void warnPlayer() noexcept {
+    const auto* taskInterface = SKSE::GetTaskInterface();
+    if (!taskInterface) return;
+    try {
+        taskInterface->AddUITask(WarningTask{});
+    } catch (...) {}
+}
+
 }  // namespace skyuiGate
