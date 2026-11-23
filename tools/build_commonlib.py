@@ -45,10 +45,8 @@ def main():
             raise SystemExit(f'vcpkg package missing: {path}')
         return path
     # /d1trimfile strips these prefixes from __FILE__ and std::source_location (which /pathmap does not).
-    maps = []
-    for path in (src, hde, out):
-        for form in dict.fromkeys((str(path) + '\\', str(path).replace('\\', '/') + '/')):
-            maps.append(f'/d1trimfile:{form}')
+    # Quoted (paths may contain spaces) and in forward-slash form, which also trims backslash paths.
+    maps = [f'"/d1trimfile:{str(path).replace(chr(92), "/")}/"' for path in (src, hde, out)]
     flags = ' '.join(['/DWIN32', '/D_WINDOWS', '/GR', '/EHsc', '/Brepro', *maps])
     env = msvc_env()
     cmake = shutil.which('cmake', path=env.get('PATH') or env.get('Path'))
