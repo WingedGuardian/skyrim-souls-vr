@@ -59,17 +59,28 @@ reports the plugin as incompatible during load. Logs are in
 
 ## Building
 
-```
-python build.py --commonlib <CommonLibSSE-NG source> --commonlib-lib <CommonLibSSE.lib>
-                --vcpkg <vcpkg installed or packages dir> [--vs-version "[17.0,18.0)" --toolset 14.44]
-```
+1. Build CommonLibSSE-NG (alandtse) at commit `729c75cdae6d9917a62e4175e369d71ba3e94a52`, with hde64 from
+   minhook (TsudaKageyu) commit `c3fcafdc10146beb5919319d0683e44e3c30d537`:
 
-* CommonLibSSE-NG (alandtse) commit `729c75cdae6d9917a62e4175e369d71ba3e94a52`, built Release with
-  `ENABLE_SKYRIM_VR=ON`, SE/AE off, MultiThreadedDLL, vcpkg triplet `x64-windows-static-md`.
+   ```
+   python tools/build_commonlib.py --commonlib <CommonLibSSE-NG source> --hde64 <minhook source>
+                                   --vcpkg <vcpkg root> --out <build dir>
+   ```
+
+   (Release, `ENABLE_SKYRIM_VR=ON`, SE/AE off, MultiThreadedDLL, Ninja.)
+
+2. Build and test the plugin:
+
+   ```
+   python build.py --commonlib <CommonLibSSE-NG source> --commonlib-lib <build dir>/CommonLibSSE.lib
+                   --vcpkg <vcpkg root>/packages --vs-version "[17.0,18.0)" --toolset 14.44
+   ```
+
 * vcpkg `x64-windows-static-md`: spdlog 1.17.0, fmt 12.2.0, directxtk, directxmath, rapidcsv, simpleini.
 * The released DLL was built with MSVC 14.44.35207 (VS 2022) and Windows SDK 10.0.26100.0. With those
-  inputs the build reproduces the released DLL byte for byte, from any folder. Newer toolsets also build
-  and pass the tests but produce different bytes.
+  inputs these two steps reproduce the released DLL byte for byte, wherever the folders are (both scripts
+  strip the folder prefixes from embedded source names). Newer toolsets also build and pass the tests but
+  produce different bytes.
 
 `build.py` also builds and runs the offline tests: the native runtime, inventory and menu policy,
 patch-slot, SkyUI gate policy and SkyrimVRTools membership tests, and twelve loader-configuration

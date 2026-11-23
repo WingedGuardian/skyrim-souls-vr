@@ -107,6 +107,13 @@ def main():
            '/D_WIN32_WINNT=0x0602', '/DSPDLOG_COMPILED_LIB', '/DSPDLOG_FMT_EXTERNAL', f'/I{SRC}',
            f'/external:I{args.commonlib / "include"}', f'/external:I{args.commonlib / "extern/openvr/headers"}',
            *[f'/external:I{d}' for d in includes], '/external:W0']
+    # Header paths end up in log/assert strings; map them to fixed names so the DLL does not
+    # depend on (or reveal) where CommonLibSSE-NG and vcpkg are on the building machine.
+    # (/d1trimfile strips the prefix from __FILE__ and std::source_location; /pathmap does not.)
+    for path in (args.commonlib, *includes, SRC, TESTS):
+        resolved = str(Path(path).resolve())
+        for form in dict.fromkeys((resolved + '\\', resolved.replace('\\', '/') + '/')):
+            cxx.append(f'/d1trimfile:{form}')
     link = ['/nologo', '/Brepro', '/MACHINE:X64', '/INCREMENTAL:NO', str(args.commonlib_lib), *map(str, libs.values()), *SYSTEM_LIBS]
 
     def run(label, exe, *cmd):
