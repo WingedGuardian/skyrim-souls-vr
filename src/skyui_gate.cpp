@@ -297,7 +297,9 @@ bool swap(unsigned long startupThreadId) noexcept {
     }
     skyui = reinterpret_cast<Callback>(base + callbackRva);
     startupThread = startupThreadId;
-    if (const auto image = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)); image && expectedEngine(image))
+    const HMODULE exe = GetModuleHandleW(L"SkyrimVR.exe");  // by name: see controller_menus.cpp install()
+    if (const auto image = reinterpret_cast<std::uintptr_t>(exe ? exe : GetModuleHandleW(nullptr));
+        image && expectedEngine(image))
         engine = image;
     const bool verifiable = fileMatches(tools, vrToolsSha256);
     const auto check = [&](Callback cb) { return verifiable ? membershipRaw(manager, cb) : Member::unknown; };

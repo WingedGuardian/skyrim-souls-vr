@@ -349,7 +349,19 @@ void install(bool unpauseMagic, bool chainForeign) noexcept {
                                     FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         }
     } catch (...) {}
-    image = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+    // Find the engine by name. MEASURED 2026-11-24: in one start GetModuleHandleW(nullptr) returned a
+    // 32 KB image instead of SkyrimVR.exe at DataLoaded, which made the byte contract fail.
+    const auto named = GetModuleHandleW(L"SkyrimVR.exe");
+    const auto main = GetModuleHandleW(nullptr);
+    image = reinterpret_cast<std::uintptr_t>(named ? named : main);
+    if (named && main && named != main) {
+        char owner[320]{};
+        describeOwner(owner, sizeof(owner), main);
+        char line[448]{};
+        std::snprintf(line, sizeof(line), "Process main module reported as %s (%s); using SkyrimVR.exe\n", owner,
+                      headerSummary(reinterpret_cast<std::uintptr_t>(main)).data());
+        record(line);
+    }
     if (!image) {
         record("Executable module unavailable; controller menus inactive\n");
         return;
