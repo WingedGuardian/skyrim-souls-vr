@@ -44,6 +44,8 @@ LOADER_CASES = [  # (label, ini text, plugin loads, expected pools)
     ('gate-on', '[General]\nControllerMenus=1\nMagicUnpause=1\nSkyUIControllerGate=1\n', True, 1),
     ('gate-off', '[General]\nControllerMenus=1\nMagicUnpause=1\nSkyUIControllerGate=0\n', True, 1),
     ('gate-invalid', '[General]\nControllerMenus=1\nSkyUIControllerGate=on\n', False, 0),
+    ('chain-off', '[General]\nControllerMenus=1\nChainForeignHandlers=0\n', True, 1),
+    ('chain-invalid', '[General]\nControllerMenus=1\nChainForeignHandlers=yes\n', False, 0),
 ]
 
 

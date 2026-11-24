@@ -6,10 +6,10 @@
 #include "native_phase.hpp"
 
 namespace soulsInventory::native {void configureInventory(bool enabled) noexcept;}
-namespace controllerMenus {void install(bool unpauseMagic) noexcept; bool isActive() noexcept;}
+namespace controllerMenus {void install(bool unpauseMagic, bool chainForeign) noexcept; bool isActive() noexcept;}
 namespace skyuiGate {bool install(unsigned long startupThreadId) noexcept; void warnPlayer() noexcept;}
 namespace soulsLoader {namespace {
-bool useControllerMenus{}, magicUnpause{}, skyuiControllerGate{}, gateWarning{};
+bool useControllerMenus{}, magicUnpause{}, skyuiControllerGate{}, gateWarning{}, chainForeignHandlers{};
 unsigned long startupThreadId{};
 bool observeNormalPhase{},inventoryUnpause{};
 static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
@@ -34,7 +34,7 @@ void message(SKSE::MessagingInterface::Message* msg) noexcept {
     if (useControllerMenus && skyuiControllerGate && msg->type == SKSE::MessagingInterface::kPostLoad)
         gateWarning = skyuiGate::install(startupThreadId);
     if (useControllerMenus && msg->type == SKSE::MessagingInterface::kDataLoaded) {
-        controllerMenus::install(magicUnpause);
+        controllerMenus::install(magicUnpause, chainForeignHandlers);
         // SkyUI VR is loaded but the gate could not install, and the menus are unpaused: tell the player.
         if (gateWarning && controllerMenus::isActive()) skyuiGate::warnPlayer();
     }
@@ -89,6 +89,10 @@ Why config(){
         const auto* gate = ini.GetValue("General","SkyUIControllerGate","1");
         if(std::strcmp(gate,"0") && std::strcmp(gate,"1"))return Why::configValue;
         skyuiControllerGate=!std::strcmp(gate,"1");
+        // Default on: another plugin already hooking a menu handler is chained, not a reason to switch off.
+        const auto* chain = ini.GetValue("General","ChainForeignHandlers","1");
+        if(std::strcmp(chain,"0") && std::strcmp(chain,"1"))return Why::configValue;
+        chainForeignHandlers=!std::strcmp(chain,"1");
         if(magicUnpause && !useControllerMenus)return Why::configValue;
 #ifdef SOULS_EXPERIMENTAL_INVENTORY
         if(useControllerMenus && (inventoryUnpause || observeNormalPhase))return Why::configValue;
@@ -102,7 +106,7 @@ bool refuse(Why reason) noexcept {why=static_cast<std::uint32_t>(reason);phase=s
 extern "C" __declspec(dllexport) bool SKSEPlugin_Query(const SKSE::QueryInterface* api,SKSE::PluginInfo* info) noexcept {
     ++soulsLoader::queries;
     if(!info)return false;
-    info->infoVersion=SKSE::PluginInfo::kVersion;info->name="SkyrimSoulsVRInventory";info->version=(1u<<24);  // 1.0.0
+    info->infoVersion=SKSE::PluginInfo::kVersion;info->name="SkyrimSoulsVRInventory";info->version=(1u<<24)|(1u<<4);  // 1.0.1
     return soulsLoader::valid(api)==soulsLoader::Why::none;
 }
 extern "C" __declspec(dllexport) bool SKSEPlugin_Load(const SKSE::LoadInterface* api) noexcept {

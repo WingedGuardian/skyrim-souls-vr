@@ -249,11 +249,56 @@ bool publishPair() noexcept {
     return true;
 }
 
-bool publishMagic() noexcept {
+// Name the module that owns a handler address, for the log ("outside any module" usually means an
+// SKSE trampoline, which another plugin's hook sits behind).
+void describeOwner(char* text, std::size_t size, const void* address) noexcept {
+    HMODULE owner{};
+    std::array<wchar_t, 512> path{};
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           static_cast<LPCWSTR>(address), &owner) &&
+        GetModuleFileNameW(owner, path.data(), static_cast<DWORD>(path.size()))) {
+        const wchar_t* name = path.data();
+        for (const wchar_t* p = path.data(); *p; ++p)
+            if (*p == L'\\' || *p == L'/') name = p + 1;
+        char narrow[256]{};
+        WideCharToMultiByte(CP_UTF8, 0, name, -1, narrow, sizeof(narrow) - 1, nullptr, nullptr);
+        std::snprintf(text, size, "%s+0x%llx", narrow,
+                      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(address) -
+                                                      reinterpret_cast<std::uintptr_t>(owner)));
+    } else {
+        std::snprintf(text, size, "0x%llx (outside any module, likely another plugin's trampoline)",
+                      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(address)));
+    }
+}
+
+#ifdef SOULS_TEST_FOREIGN_HANDLER
+// Test builds only: stands in for another plugin's hook on the Inventory slot.
+RE::UI_MESSAGE_RESULTS testForeignHandler(RE::IMenu* menu, RE::UIMessage& message) {
+    return reinterpret_cast<Process>(image + inventory.process)(menu, message);
+}
+#endif
+
+// The handler Souls will forward to: the stock one, or (when chaining is allowed) whatever another
+// plugin already installed in the slot. Returns nullptr when Souls should leave this menu alone.
+Process chooseOriginal(Target& target, Process stock, bool chainForeign) noexcept {
+    const auto current = std::atomic_ref<Process>(slot(target)).load();
+    if (current == stock) return stock;
+    char owner[320]{};
+    describeOwner(owner, sizeof(owner), reinterpret_cast<const void*>(current));
+    char line[448]{};
+    std::snprintf(line, sizeof(line), "%s handler is already hooked by %s; %s\n", target.name, owner,
+                  chainForeign ? "working alongside it (ChainForeignHandlers=1)"
+                               : "leaving this menu stock (ChainForeignHandlers=0)");
+    record(line);
+    return chainForeign && current ? current : nullptr;
+}
+
+bool publishMagic(bool chainForeign) noexcept {
     const auto address = image + magic.process;
     if (std::memcmp(reinterpret_cast<const void*>(address), magicEntry, sizeof(magicEntry)) != 0)
         return false;
-    const auto original = reinterpret_cast<Process>(address);
+    const auto original = chooseOriginal(magic, reinterpret_cast<Process>(address), chainForeign);
+    if (!original) return false;
     magic.original.store(original, std::memory_order_release);
     return exchangeSlot(magic, original, &bridge<magic>);
 }
@@ -296,7 +341,7 @@ bool rangeMatches(std::uintptr_t address, const unsigned char* bytes, std::size_
 }
 }
 
-void install(bool unpauseMagic) noexcept {
+void install(bool unpauseMagic, bool chainForeign) noexcept {
     if (attempted.test_and_set()) return;
     try {
         if (auto dir = SKSE::log::log_directory()) {
@@ -323,10 +368,14 @@ void install(bool unpauseMagic) noexcept {
             return;
         }
     }
+#ifdef SOULS_TEST_FOREIGN_HANDLER
+    if (!exchangeSlot(inventory, reinterpret_cast<Process>(image + inventory.process), &testForeignHandler))
+        record("TEST: could not plant the stand-in foreign Inventory handler\n");
+#endif
     for (auto* target : {&selector, &inventory}) {
-        const auto original = reinterpret_cast<Process>(image + target->process);
-        if (std::atomic_ref<Process>(slot(*target)).load() != original) {
-            record("Existing menu handler differs; controller menus inactive\n");
+        const auto original = chooseOriginal(*target, reinterpret_cast<Process>(image + target->process), chainForeign);
+        if (!original) {
+            record("Controller menus inactive (selector and Inventory are enabled together)\n");
             return;
         }
         target->original.store(original, std::memory_order_release);
@@ -346,7 +395,7 @@ void install(bool unpauseMagic) noexcept {
     }
     if (!publishPair() || !ownsCloseCall()) return;
     // Magic is optional. A foreign Magic handler leaves the accepted pair enabled.
-    if (unpauseMagic) magicInstalled = publishMagic();
+    if (unpauseMagic) magicInstalled = publishMagic(chainForeign);
     active.store(true, std::memory_order_release);
     record("Enabled native TweenMenu and InventoryMenu Show and close; stock UI scheduling\n");
     if (unpauseMagic) record(magicInstalled ? "Enabled native MagicMenu Show and close\n" :

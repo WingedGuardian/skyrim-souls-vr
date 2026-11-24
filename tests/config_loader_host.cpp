@@ -97,7 +97,7 @@ int wmain(int argc,wchar_t** argv){
     if(!statusExport(&state,sizeof(state)))return 13;
     const bool statusRefusals=!statusExport(nullptr,sizeof(state)) && !statusExport(&state,sizeof(state)-1);
     std::printf("{\"query\":%u,\"load\":%u,\"second_load\":%u,\"info_valid\":%u,\"status_refusals\":%u,\"sdk_queries\":%u,\"sdk_dispatchers\":%u,\"registration_calls\":%u,\"get_handles\":%u,\"get_releases\":%u,\"get_plugininfo\":%u,\"tasks\":%u,\"pools\":%u,\"other_registrations\":%u,\"listener\":%u,\"packet_hex\":\"",
-        queried,loaded,second,info.infoVersion==1 && info.name && std::strcmp(info.name,"SkyrimSoulsVRInventory")==0 && info.version==(1u<<24),statusRefusals,
+        queried,loaded,second,info.infoVersion==1 && info.name && std::strcmp(info.name,"SkyrimSoulsVRInventory")==0 && info.version==((1u<<24)|(1u<<4)),statusRefusals,
         queries,dispatchers,registrationCalls,handles,releases,pluginInfoCalls,tasks,pools,otherRegistrations,listener!=nullptr);
     const auto* bytes=reinterpret_cast<const unsigned char*>(&state);
     for(std::size_t i=0;i<sizeof(state);++i)std::printf("%02x",bytes[i]);std::puts("\"}");return 0;

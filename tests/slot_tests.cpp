@@ -103,10 +103,12 @@ void testSlots() {
     expect(exchangeSlot(inventory, foreign, stock), "reset test owner");
     expect(publishPair() && !active && ownsPair(), "handlers alone do not enable any pause changes");
     active.store(true);
-    expect(!publishMagic() && ownsPair() && slot(magic) == foreign,
-           "foreign Magic handler leaves the accepted pair owned");
-    expect(exchangeSlot(magic, foreign, reinterpret_cast<Process>(magicAddress)), "restore fixture Magic stock slot");
-    expect(publishMagic() && ownsPair(), "publish independent Magic handler");
+    expect(!publishMagic(false) && ownsPair() && slot(magic) == foreign,
+           "foreign Magic handler with chaining off leaves Magic stock and the pair owned");
+    expect(publishMagic(true) && ownsPair() && slot(magic) == &bridge<magic> && magic.original.load() == foreign,
+           "chaining wraps the foreign Magic handler and forwards to it");
+    expect(exchangeSlot(magic, &bridge<magic>, reinterpret_cast<Process>(magicAddress)), "restore fixture Magic stock slot");
+    expect(publishMagic(false) && ownsPair(), "publish independent Magic handler");
     magicInstalled=true;
     expect(ownsMagic(), "Magic ownership tracks the exact published handler");
     expect(exchangeSlot(magic, &bridge<magic>, foreign) && !ownsMagic() && ownsPair(),
