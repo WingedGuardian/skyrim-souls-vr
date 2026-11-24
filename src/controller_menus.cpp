@@ -22,6 +22,7 @@ struct Target {
     std::uintptr_t vtable, process;
     std::atomic<Process> original{};
     std::atomic<unsigned> samples{};
+    std::atomic_flag foreignCallerLogged{};
     unsigned closeSamples{};
     // Accessed only under the engine's message locks. Never dereferenced.
     std::uintptr_t openedIdentity{};
@@ -158,13 +159,35 @@ bool prepareCloseCall() {
 
 bool ownsPair() noexcept;
 bool ownsMagic() noexcept;
+void describeOwner(char* text, std::size_t size, const void* address) noexcept;
+
+// Once per menu: a show message that did not come from the game's menu-open path (for example another
+// plugin that hooked this menu after Souls and calls Souls from inside its own handler). Souls leaves
+// that open paused; the log names who called.
+void noteForeignCaller(Target& target, std::uintptr_t caller) noexcept {
+    if (target.foreignCallerLogged.test_and_set()) return;
+    char owner[320]{};
+    describeOwner(owner, sizeof(owner), reinterpret_cast<const void*>(caller));
+    char line[512]{};
+    std::snprintf(line, sizeof(line),
+                  "%s show came from %s, not the game's menu-open path; left paused (another plugin may have "
+                  "hooked this menu after Souls)\n", target.name, owner);
+    record(line);
+}
 
 template<Target& target>
 __declspec(noinline) RE::UI_MESSAGE_RESULTS bridge(RE::IMenu* menu, RE::UIMessage& message) {
     const auto caller = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
     const auto result = target.original.load(std::memory_order_acquire)(menu, message);
-    if (!active.load(std::memory_order_acquire) || caller != image + stockShowReturn || !menu)
+    if (!active.load(std::memory_order_acquire) || caller != image + stockShowReturn || !menu) {
+        if (active.load(std::memory_order_relaxed) && menu && caller != image + stockShowReturn &&
+            message.type.underlying() == static_cast<std::uint32_t>(RE::UI_MESSAGE_TYPE::kShow)) {
+            const DWORD outgoing = GetLastError();
+            noteForeignCaller(target, caller);
+            SetLastError(outgoing);
+        }
         return result;
+    }
 
     const DWORD outgoing = GetLastError();
     const DWORD thread = GetCurrentThreadId();
