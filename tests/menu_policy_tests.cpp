@@ -108,6 +108,26 @@ int main() {
         check(containerUnpauses(2, settings) == settings.pickpocket, "pickpocket has its own switch");
         check(!containerUnpauses(3, settings) && !containerUnpauses(255, settings), "other container modes stay stock");
     }
+    DistanceClose distance;
+    distance.begin();
+    check(!distance.observe(220, 210) && !distance.armed, "remote initial open does not arm");
+    check(!distance.observe(210, 0) && !distance.armed, "zero threshold disables auto-close");
+    check(!distance.observe(210, 210) && distance.armed, "threshold equality arms without closing");
+    check(!distance.observe(-1, 210) && !distance.observe(NAN, 210), "invalid target data does not close");
+    check(distance.observe(211, 210), "armed target beyond threshold queues close");
+    distance.queue();
+    check(!distance.observe(212, 210), "duplicate close blocked while pending");
+    distance.begin();
+    check(!distance.observe(200, 210) && !distance.observe(221, 210), "reused menu waits for old tag");
+    check(!distance.consume(true, 221, 210), "old tagged Hide cannot close a newer opening");
+    check(distance.observe(221, 210), "new opening can queue after retired tag");
+    distance.queue();
+    check(!distance.consume(true, 200, 210), "return to range cancels queued Hide");
+    distance.queue();
+    check(!distance.consume(false, 221, 210), "wrong menu or retired target cancels queued Hide");
+    distance.queue();
+    check(distance.consume(true, 221, 210), "current valid opening forwards Hide");
+    check(!distance.observe(240, 210) && !distance.consume(true, 240, 210), "one accepted close per opening");
     std::printf("%u policy and handoff checks passed\n", checks);
 }
 

@@ -1,10 +1,12 @@
 #pragma once
+#include <cmath>
 #include <cstdint>
 
 namespace controllerMenus {
 struct MenuSettings {
     bool selector{}, inventory{}, magic{}, favorites{};
     bool container{}, barter{}, gift{}, pickpocket{};
+    float autoCloseDistance{3.0f};
 
     constexpr bool any() const noexcept {
         return selector || inventory || magic || favorites || container || barter || gift || pickpocket;
@@ -22,6 +24,37 @@ constexpr bool containerUnpauses(std::uint32_t mode, const MenuSettings& setting
         return false;
     }
 }
+
+struct DistanceClose {
+    std::uint64_t opening{};
+    std::uint64_t pending{};
+    bool armed{};
+    bool sent{};
+
+    void begin() noexcept {
+        if (++opening == 0) ++opening;
+        armed = sent = false;
+    }
+
+    bool outOfRange(double distance, double limit) const noexcept {
+        return std::isfinite(distance) && distance >= 0 && limit > 0 && distance > limit;
+    }
+
+    bool observe(double distance, double limit) noexcept {
+        if (limit <= 0 || !std::isfinite(distance) || distance < 0) return false;
+        if (distance <= limit) armed = true;
+        return armed && !sent && !pending && outOfRange(distance, limit);
+    }
+
+    void queue() noexcept { pending = opening; }
+
+    bool consume(bool current, double distance, double limit) noexcept {
+        const bool accept = pending && pending == opening && current && outOfRange(distance, limit);
+        pending = 0;
+        sent = sent || accept;
+        return accept;
+    }
+};
 
 enum class CloseAction { forget, keepWatching, restoreCached };
 constexpr CloseAction closeAction(bool cacheOwnsOpenedMenu, bool offStack, bool stackFlag) noexcept {

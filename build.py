@@ -46,6 +46,11 @@ LOADER_CASES = [  # (label, ini text, plugin loads, expected pools)
     ('gate-invalid', '[General]\nControllerMenus=1\nSkyUIControllerGate=on\n', False, 0),
     ('chain-off', '[General]\nControllerMenus=1\nChainForeignHandlers=0\n', True, 1),
     ('chain-invalid', '[General]\nControllerMenus=1\nChainForeignHandlers=yes\n', False, 0),
+    ('auto-close-disabled', '[General]\nControllerMenus=1\nAutoCloseDistance=0\n', True, 1),
+    ('auto-close-custom', '[General]\nControllerMenus=1\nAutoCloseDistance=2.5\n', True, 1),
+    ('auto-close-invalid', '[General]\nControllerMenus=1\nAutoCloseDistance=3 metres\n', False, 0),
+    ('auto-close-negative', '[General]\nControllerMenus=1\nAutoCloseDistance=-1\n', False, 0),
+    ('auto-close-nonfinite', '[General]\nControllerMenus=1\nAutoCloseDistance=nan\n', False, 0),
     ('master-off', '[General]\nControllerMenus=0\nMagicMenu=1\nFavoritesMenu=1\n', True, 0),
     ('magic-explicit-off', '[General]\nControllerMenus=1\nMagicUnpause=1\nMagicMenu=0\n'
      'TweenMenu=0\nInventoryMenu=0\nFavoritesMenu=0\nContainerMenu=0\nBarterMenu=0\nGiftMenu=0\nPickpocket=0\n', True, 0),

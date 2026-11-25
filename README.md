@@ -12,8 +12,8 @@ stock and logs why in `SkyrimSoulsVR-controller-menus.log`.
 
 The released selector, Inventory, and Magic behavior passed headset testing, including repeated Magic
 and Inventory switching. Container and barter were checked for controller-input regressions.
-The new menus and independent switches require in-game verification. Distance-based closing is
-still being qualified. Journal retains its stock pause behavior.
+The new menus, their independent switches, and distance-based closing require in-game verification.
+Journal retains its stock pause behavior.
 
 ### SkyUI VR controller gate
 
@@ -56,6 +56,8 @@ ContainerMenu=1
 BarterMenu=1
 GiftMenu=1
 Pickpocket=1
+; Distance in metres (0 disables distance-based closing)
+AutoCloseDistance=3.0
 ; SkyUI VR controller gate (default 1; only set 0 to diagnose)
 SkyUIControllerGate=1
 ; work alongside another plugin that already hooks one of these menus (0 = leave that menu stock)
@@ -67,6 +69,12 @@ the new menus to unpaused. Set any of their switches to `0` for stock behavior. 
 and Inventory are enabled, their handler installation remains paired. `ContainerMenu` covers ordinary
 looting and container theft. `Pickpocket` controls the separate pickpocket mode of that menu. NPC and
 unrecognized modes keep stock behavior.
+
+Auto-close applies to enabled Containers, Barter, Gift and Pickpocketing. It arms after the player
+comes within range of the current target. An opening with an unresolved or ambiguous target keeps
+its normal manual close. A queued close is canceled if the target changes, the player returns within
+range, or the menu has since reopened. An unsupported native close path leaves auto-close inactive
+and logs the reason.
 
 Values are `0` or `1`. Comments go on their own line: a comment after a value makes the value invalid.
 Any invalid value is refused and the plugin stays inactive rather than guessing; `sksevr.log` then

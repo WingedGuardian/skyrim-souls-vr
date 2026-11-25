@@ -1,6 +1,7 @@
 #include <SKSE/Impl/PCH.h>
 #include <SKSE/SKSE.h>
 #include <Windows.h>
+#include <charconv>
 #include <SimpleIni.h>
 #include "loader.hpp"
 #include "menu_policy.hpp"
@@ -100,6 +101,12 @@ Why config(){
             !readSwitch("Pickpocket", true, menus.pickpocket) ||
             !readSwitch("SkyUIControllerGate", true, skyuiControllerGate) ||
             !readSwitch("ChainForeignHandlers", true, chainForeignHandlers))
+            return Why::configValue;
+        const auto* distance = ini.GetValue("General", "AutoCloseDistance", "3.0");
+        const auto* end = distance + std::strlen(distance);
+        const auto parsed = std::from_chars(distance, end, menus.autoCloseDistance, std::chars_format::general);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(menus.autoCloseDistance) ||
+            menus.autoCloseDistance < 0)
             return Why::configValue;
         // Preserve the legacy contradiction check when no explicit MagicMenu replaces it.
         if (!enabled && legacyMagic && !ini.GetValue("General", "MagicMenu", nullptr))

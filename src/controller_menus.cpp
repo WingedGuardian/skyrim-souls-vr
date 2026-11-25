@@ -1,6 +1,9 @@
 #include <SKSE/Impl/PCH.h>
 #include <SKSE/SKSE.h>
 #include <RE/I/IMenu.h>
+#include <RE/I/IUIMessageData.h>
+#include <RE/P/PlayerCharacter.h>
+#include <RE/U/UIMessageQueue.h>
 #include <RE/U/UIMessage.h>
 #include <RE/U/UI.h>
 #include <RE/M/MenuOpenCloseEvent.h>
@@ -28,6 +31,12 @@ struct Target {
     unsigned closeSamples{};
     // Accessed only under the engine's message locks. Never dereferenced.
     std::uintptr_t openedIdentity{};
+    RE::RefHandle handle{};
+    DistanceClose distanceClose{};
+    std::uint64_t nextDistanceSample{};
+    bool advanceInstalled{};
+    // The verified queue path copies this pointer as an opaque, non-owning tag.
+    RE::IUIMessageData closeTag{};
 };
 Target selector{"TweenMenu", selectorVtable, selectorProcess, selectorEntry};
 Target inventory{"InventoryMenu", inventoryVtable, inventoryProcess, inventoryEntry};
@@ -38,6 +47,8 @@ Target barter{"BarterMenu", barterVtable, barterProcess, barterEntry};
 Target gift{"GiftMenu", giftVtable, giftProcess, giftEntry};
 bool paired{};
 MenuSettings configuredMenus{};
+std::uint64_t hidePatch{};
+constexpr auto distanceMenus = std::array{&container, &barter, &gift};
 std::uintptr_t image{};
 std::atomic<bool> active{};
 std::atomic_flag attempted{};
@@ -165,6 +176,7 @@ bool prepareCloseCall() {
 }
 
 bool ownsPair() noexcept;
+RE::RefHandle distanceTarget(const Target& target) noexcept;
 template<Target& target>
 bool ownsTarget() noexcept;
 void describeOwner(char* text, std::size_t size, const void* address) noexcept;
@@ -186,6 +198,14 @@ void noteForeignCaller(Target& target, std::uintptr_t caller) noexcept {
 template<Target& target>
 __declspec(noinline) RE::UI_MESSAGE_RESULTS bridge(RE::IMenu* menu, RE::UIMessage& message) {
     const auto caller = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
+    if constexpr (&target == &container || &target == &barter || &target == &gift) {
+        // A valid tagged Hide is stripped by the shared dispatcher. If a later
+        // hook bypasses it but still calls this slot, fail closed.
+        if (message.data == &target.closeTag) {
+            message.data = nullptr;
+            return RE::UI_MESSAGE_RESULTS::kIgnore;
+        }
+    }
     const auto result = target.original.load(std::memory_order_acquire)(menu, message);
     if (!active.load(std::memory_order_acquire) || caller != image + stockShowReturn || !menu) {
         if (active.load(std::memory_order_relaxed) && menu && caller != image + stockShowReturn &&
@@ -222,6 +242,13 @@ __declspec(noinline) RE::UI_MESSAGE_RESULTS bridge(RE::IMenu* menu, RE::UIMessag
                                       ready, nameMatches, true);
         if (action == Decision::changed) {
             target.openedIdentity = reinterpret_cast<std::uintptr_t>(menu);
+            if constexpr (&target == &container || &target == &barter || &target == &gift) {
+                if (target.advanceInstalled) {
+                    target.distanceClose.begin();
+                    target.nextDistanceSample = 0;
+                    target.handle = distanceTarget(target);
+                }
+            }
             menu->menuFlags.reset(RE::IMenu::Flag::kPausesGame);
         }
         if (target.samples.fetch_add(1, std::memory_order_relaxed) < 12) {
@@ -358,6 +385,244 @@ bool publishIndividual(bool chainForeign) noexcept {
     return target.installed;
 }
 
+
+using Advance = void (*)(RE::IMenu*, float, std::uint32_t);
+
+Advance& advanceSlot(Target& target) noexcept {
+    return *reinterpret_cast<Advance*>(image + target.vtable + 0x28);
+}
+
+RE::RefHandle distanceTarget(const Target& target) noexcept {
+    auto read = [](std::uintptr_t rva) { return *reinterpret_cast<const RE::RefHandle*>(image + rva); };
+    if (&target == &container) return read(containerHandle);
+    if (&target == &barter) return read(barterHandle);
+    const auto player = RE::PlayerCharacter::GetSingleton();
+    if (!player) return 0;
+    const auto gifter = read(giftGifter), receiver = read(giftReceiver);
+    if (!gifter || !receiver || gifter == receiver) return 0;
+    auto from = RE::TESObjectREFR::LookupByHandle(gifter);
+    auto to = RE::TESObjectREFR::LookupByHandle(receiver);
+    if (!from || !to) return 0;
+    if (from.get() == player && to.get() != player) return receiver;
+    if (to.get() == player && from.get() != player) return gifter;
+    return 0;
+}
+
+double targetDistance(const Target& target) noexcept {
+    if (!target.handle || distanceTarget(target) != target.handle) return -1;
+    const auto* player = RE::PlayerCharacter::GetSingleton();
+    const auto ref = RE::TESObjectREFR::LookupByHandle(target.handle);
+    if (!player || !ref || ref.get() == player || ref->IsDisabled()) return -1;
+    const auto* cell = player->GetParentCell();
+    const auto* targetCell = ref->GetParentCell();
+    if (!cell || !targetCell) return -1;
+    if (cell != targetCell) {
+        const auto* world = player->GetWorldspace();
+        if (!world || world != ref->GetWorldspace()) return -1;
+    }
+    const auto pos = player->GetPosition(), other = ref->GetPosition();
+    return std::hypot(static_cast<double>(pos.x) - other.x,
+                      static_cast<double>(pos.y) - other.y,
+                      static_cast<double>(pos.z) - other.z);
+}
+
+double distanceLimit() noexcept {
+    return static_cast<double>(configuredMenus.autoCloseDistance) * unitsPerMeter;
+}
+
+bool ownsHideCall() noexcept {
+    const auto bytes = std::bit_cast<std::array<unsigned char, 8>>(hidePatch);
+    return hidePatch && rangeMatches(image + hideWord, bytes.data(), bytes.size());
+}
+
+bool ownsProcess(Target& target) noexcept {
+    const auto current = std::atomic_ref<Process>(slot(target)).load();
+    if (&target == &container) return current == &bridge<container>;
+    if (&target == &barter) return current == &bridge<barter>;
+    return current == &bridge<gift>;
+}
+
+bool currentDistanceMenu(const Target& target, const RE::UI& ui, const RE::IMenu* menu) noexcept {
+    return menu && target.openedIdentity == reinterpret_cast<std::uintptr_t>(menu) &&
+        !offStack(ui, menu) && ui.numPausesGame == 0 &&
+        *reinterpret_cast<const std::uintptr_t*>(menu) == image + target.vtable &&
+        menu->menuFlags.all(RE::IMenu::Flag::kOnStack) &&
+        !menu->menuFlags.all(RE::IMenu::Flag::kPausesGame);
+}
+
+RE::UI_MESSAGE_RESULTS dispatchHide(RE::IMenu* menu, RE::UIMessage& message) {
+    const auto incoming = GetLastError();
+    for (auto* target : distanceMenus) {
+        if (message.data != &target->closeTag) continue;
+        // Strip our payload before the original or any foreign handler sees it.
+        // A consumed message is never allowed to carry this tag back into the queue.
+        message.data = nullptr;
+        const auto* ui = lockedUi(GetCurrentThreadId());
+        if (!ui || ui != registeredUi) {
+            SetLastError(incoming);
+            return RE::UI_MESSAGE_RESULTS::kIgnore;
+        }
+        const bool current = target->distanceClose.pending == target->distanceClose.opening &&
+            target->distanceClose.pending != 0 && active.load(std::memory_order_acquire) && ownsCloseCall() &&
+            message.type == RE::UI_MESSAGE_TYPE::kHide &&
+            std::strcmp(message.menu.c_str(), target->name) == 0 &&
+            currentDistanceMenu(*target, *ui, menu) && ownsProcess(*target);
+        const auto distance = current ? targetDistance(*target) : -1;
+        if (!target->distanceClose.consume(current, distance, distanceLimit())) {
+            SetLastError(incoming);
+            return RE::UI_MESSAGE_RESULTS::kIgnore;
+        }
+        record("Accepted distance auto-close for matching menu opening\n");
+        break;
+    }
+    const auto handler = (*reinterpret_cast<Process* const*>(menu))[4];
+    SetLastError(incoming);
+    return handler(menu, message);
+}
+
+using HideRelay = std::array<unsigned char, 78>;
+
+HideRelay makeHideRelay() noexcept {
+    HideRelay relay{
+        0x48, 0x8b, 0xcf,                   // mov rcx,rdi
+        0x48, 0x8b, 0x42, 0x10,             // mov rax,[rdx+10h] (message data)
+        0x48, 0x3b, 0x05, 0x20, 0, 0, 0, 0x74, 0x18, // compare container tag, je tagged
+        0x48, 0x3b, 0x05, 0x1f, 0, 0, 0, 0x74, 0x0f, // compare barter tag, je tagged
+        0x48, 0x3b, 0x05, 0x1e, 0, 0, 0, 0x74, 0x06, // compare gift tag, je tagged
+        0x48, 0x8b, 0x01, 0xff, 0x60, 0x20, // ordinary: mov rax,[rcx]; jmp [rax+20h]
+        0xff, 0x25, 0x18, 0, 0, 0           // tagged: jmp [rip+18h]
+    };
+    const std::array<std::uintptr_t, 4> addresses{
+        reinterpret_cast<std::uintptr_t>(&container.closeTag),
+        reinterpret_cast<std::uintptr_t>(&barter.closeTag),
+        reinterpret_cast<std::uintptr_t>(&gift.closeTag),
+        reinterpret_cast<std::uintptr_t>(&dispatchHide)
+    };
+    std::memcpy(relay.data() + 46, addresses.data(), sizeof(addresses));
+    return relay;
+}
+
+bool prepareHideCall() {
+    auto& trampoline = SKSE::GetTrampoline();
+    if (trampoline.free_size() < sizeof(HideRelay)) return false;
+    auto* relay = trampoline.allocate<HideRelay>();
+    const auto displacement = reinterpret_cast<std::intptr_t>(relay) -
+        static_cast<std::intptr_t>(image + hideCall + 5);
+    if (displacement < std::numeric_limits<std::int32_t>::min() ||
+        displacement > std::numeric_limits<std::int32_t>::max()) return false;
+    *relay = makeHideRelay();
+    if (!FlushInstructionCache(GetCurrentProcess(), relay, sizeof(HideRelay))) return false;
+    constexpr std::array<unsigned char, 8> stock{0xd5,0x48,0x8b,0xcf,0xff,0x50,0x20,0x83};
+    auto patch = stock;
+    // NOP then CALL preserves the native return instruction at F1AA57.
+    patch[1] = 0x90;
+    patch[2] = 0xe8;
+    const auto relative = static_cast<std::int32_t>(displacement);
+    std::memcpy(patch.data() + 3, &relative, sizeof(relative));
+    hidePatch = std::bit_cast<std::uint64_t>(patch);
+    return exchangeCloseCall(reinterpret_cast<void*>(image + hideWord),
+                             std::bit_cast<std::uint64_t>(stock), hidePatch);
+}
+
+const RE::UI* idleMovieUi(DWORD thread) noexcept {
+    // Message processing owns the outer CS from before its first pop. Exclude
+    // it here so an empty queue cannot hide a popped but unconsumed tag.
+    const auto* cs = reinterpret_cast<const volatile CRITICAL_SECTION*>(image + 0x318B978);
+    if (cs->OwningThread || cs->RecursionCount) return nullptr;
+    const auto ui = *reinterpret_cast<const volatile std::uintptr_t*>(image + 0x1F83200);
+    if (!ui) return nullptr;
+    const auto* lock = reinterpret_cast<const volatile std::uint32_t*>(ui + 0x158);
+    return lock[0] == thread && lock[1] == 1 ? reinterpret_cast<const RE::UI*>(ui) : nullptr;
+}
+
+bool queueEmpty(RE::UIMessageQueue& queue) noexcept {
+    auto& native = queue.messages;
+    static_assert(offsetof(RE::BSTCommonMessageQueue<RE::UIMessage*>, lock) == 8);
+    using Queue = RE::BSTCommonStaticMessageQueue<RE::UIMessage*, 100>;
+    static_assert(offsetof(Queue, numEntries) == 0x330);
+    auto* lock = reinterpret_cast<volatile LONG*>(&native.lock);
+    if (InterlockedCompareExchange(lock, 1, 0) != 0) return false;
+    const bool empty = native.numEntries == 0;
+    InterlockedExchange(lock, 0);
+    return empty;
+}
+
+bool recognizedQueue(const RE::UIMessageQueue& queue) noexcept {
+    const auto table = *reinterpret_cast<const std::uintptr_t* const*>(&queue.messages);
+    return table == reinterpret_cast<const std::uintptr_t*>(image + messageQueueTable) &&
+        table[1] == image + 0xf1f260 && table[3] == image + 0xf1f210 &&
+        table[5] == image + 0xf1e6b0 && table[6] == image + 0xf1e640;
+}
+
+template<Target& target>
+void __declspec(noinline) advanceDistance(RE::IMenu* menu, float interval, std::uint32_t currentTime) {
+    const auto caller = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
+    reinterpret_cast<Advance>(image + movieAdvance)(menu, interval, currentTime);
+    const auto outgoing = GetLastError();
+    if (active.load(std::memory_order_acquire) && caller == image + movieAdvanceReturn &&
+        ownsCloseCall() && ownsHideCall() && target.advanceInstalled && ownsProcess(target)) {
+        const auto* ui = idleMovieUi(GetCurrentThreadId());
+        if (ui && ui == registeredUi && target.handle && currentDistanceMenu(target, *ui, menu)) {
+            const auto now = GetTickCount64();
+            if (now >= target.nextDistanceSample) {
+                target.nextDistanceSample = now + 200;
+                auto* queue = RE::UIMessageQueue::GetSingleton();
+                if (queue && recognizedQueue(*queue)) {
+                    auto& close = target.distanceClose;
+                    // An unmatched hide may be dropped without invoking any menu.
+                    // Under the Advance and queue locks, an empty queue proves that
+                    // no previous reference to this tag remains in flight.
+                    if (close.pending && queueEmpty(*queue)) close.pending = 0;
+                    if (close.observe(targetDistance(target), distanceLimit())) {
+                        close.queue();
+                        queue->AddMessage(RE::BSFixedString(target.name), RE::UI_MESSAGE_TYPE::kHide, &target.closeTag);
+                    }
+                }
+            }
+        }
+    }
+    SetLastError(outgoing);
+}
+
+template<Target& target>
+void enableDistance() noexcept {
+    if (!target.installed) return;
+    auto& slot = advanceSlot(target);
+    auto expected = reinterpret_cast<Advance>(image + movieAdvance);
+    DWORD prior{}, ignored{};
+    if (!VirtualProtect(&slot, sizeof(slot), PAGE_READWRITE, &prior)) return;
+    const bool published = std::atomic_ref<Advance>(slot).compare_exchange_strong(expected, &advanceDistance<target>);
+    const bool restored = VirtualProtect(&slot, sizeof(slot), prior, &ignored) ||
+                          VirtualProtect(&slot, sizeof(slot), prior, &ignored);
+    target.advanceInstalled = published && restored;
+    if (!target.advanceInstalled) record("Auto-close refused by movie handler ownership or protection\n");
+}
+
+void installDistance() noexcept {
+    if (configuredMenus.autoCloseDistance == 0 ||
+        (!container.installed && !barter.installed && !gift.installed)) return;
+    for (const auto& range : autoCloseRanges) {
+        if (!rangeMatches(image + range.rva, range.bytes.data(), range.bytes.size())) {
+            record("Auto-close inactive: native distance or queue contract differs\n");
+            return;
+        }
+    }
+    try {
+        if (!prepareHideCall()) {
+            record("Auto-close inactive: native Hide publication refused\n");
+            return;
+        }
+    } catch (...) {
+        record("Auto-close inactive: native Hide relay could not be prepared\n");
+        return;
+    }
+    enableDistance<container>();
+    enableDistance<barter>();
+    enableDistance<gift>();
+    if (container.advanceInstalled || barter.advanceInstalled || gift.advanceInstalled)
+        record("Enabled distance auto-close on qualified item menus\n");
+}
+
 bool expectedImage(std::uintptr_t base) noexcept {
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
     if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x800) return false;
@@ -489,6 +754,7 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
     if (settings.gift)
         record(publishIndividual<gift>(chainForeign) ? "Enabled native GiftMenu Show and close\n"
                                                      : "GiftMenu stays stock\n");
+    installDistance();
     active.store(ownsCloseCall() && (paired || selector.installed || inventory.installed || magic.installed ||
                  favorites.installed || container.installed || barter.installed || gift.installed),
                  std::memory_order_release);

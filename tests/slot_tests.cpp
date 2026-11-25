@@ -78,6 +78,79 @@ void testCloseCall() {
     expect(VirtualFree(memory, 0, MEM_RELEASE) != 0, "release executable fixture");
 }
 
+unsigned hideCalls{};
+void* expectedHideReturn{};
+RE::IUIMessageData ordinaryPayload;
+
+RE::UI_MESSAGE_RESULTS __declspec(noinline) fakeStockHide(RE::IMenu*, RE::UIMessage& message) {
+    expect(message.data == &ordinaryPayload && message.type == RE::UI_MESSAGE_TYPE::kHide,
+           "ordinary Hide retains its native type and payload");
+    expect(GetLastError() == 901, "Hide bridge preserves incoming last error");
+    expect(_ReturnAddress() == expectedHideReturn, "ordinary Hide retains the original return address");
+    ++hideCalls;
+    SetLastError(903);
+    return RE::UI_MESSAGE_RESULTS::kPassOn;
+}
+
+void testHideDispatch() {
+    auto* memory = static_cast<std::byte*>(VirtualAlloc(nullptr, 0x3190000, MEM_RESERVE, PAGE_NOACCESS));
+    expect(memory != nullptr, "reserve fake UI address ranges");
+    image = reinterpret_cast<std::uintptr_t>(memory);
+    for (const auto offset : {0x318b000u, 0x1f83000u})
+        expect(VirtualAlloc(memory + offset, 4096, MEM_COMMIT, PAGE_READWRITE) != nullptr,
+               "commit only the fake lock and singleton pages");
+    auto* cs = reinterpret_cast<CRITICAL_SECTION*>(memory + 0x318b978);
+    cs->OwningThread = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(GetCurrentThreadId()));
+    cs->RecursionCount = 1;
+    alignas(RE::UI) std::array<std::byte, sizeof(RE::UI)> ui{};
+    auto* lock = reinterpret_cast<std::uint32_t*>(ui.data() + 0x158);
+    lock[0] = static_cast<std::uint32_t>(GetCurrentThreadId());
+    lock[1] = 1;
+    registeredUi = reinterpret_cast<RE::UI*>(ui.data());
+    *reinterpret_cast<RE::UI**>(memory + 0x1f83200) = registeredUi;
+
+    Process table[]{nullptr, nullptr, nullptr, nullptr, &fakeStockHide};
+    Process* object = table;
+    auto* menu = reinterpret_cast<RE::IMenu*>(&object);
+    alignas(RE::UIMessage) std::byte storage[sizeof(RE::UIMessage)]{};
+    auto& message = *::new (storage) RE::UIMessage{};
+    message.type = RE::UI_MESSAGE_TYPE::kHide;
+    message.data = &ordinaryPayload;
+    auto* code = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    expect(code != nullptr, "allocate executable Hide relay fixture");
+    // Save RDI, supply the original game's menu register, and call the actual relay.
+    constexpr unsigned char entry[] = {0x57,0x48,0x83,0xec,0x20,0x48,0x8b,0xf9,
+        0xe8,51,0,0,0,0x48,0x83,0xc4,0x20,0x5f,0xc3};
+    std::memcpy(code, entry, sizeof(entry));
+    const auto relay = makeHideRelay();
+    std::memcpy(code + 64, relay.data(), relay.size());
+    DWORD prior{};
+    expect(VirtualProtect(code, 4096, PAGE_EXECUTE_READ, &prior) != 0, "protect executable Hide relay fixture");
+    expect(FlushInstructionCache(GetCurrentProcess(), code, 4096) != 0, "flush Hide relay fixture");
+    expectedHideReturn = code + 13;
+    const auto executeHide = reinterpret_cast<Process>(code);
+    SetLastError(901);
+    expect(executeHide(menu, message) == RE::UI_MESSAGE_RESULTS::kPassOn && hideCalls == 1 &&
+           GetLastError() == 903, "stock Hide forwards through the compiled dispatcher");
+
+    container.distanceClose.begin();
+    container.distanceClose.queue();
+    container.distanceClose.begin();
+    active.store(true);
+    message.data = &container.closeTag;
+    SetLastError(905);
+    expect(executeHide(menu, message) == RE::UI_MESSAGE_RESULTS::kIgnore && hideCalls == 1 &&
+           !message.data && !container.distanceClose.pending && GetLastError() == 905,
+           "compiled Hide dispatcher drops the old tag after the same menu reopens");
+    message.data = &container.closeTag;
+    expect(bridge<container>(menu, message) == RE::UI_MESSAGE_RESULTS::kIgnore && !message.data,
+           "a bypassed shared dispatcher cannot pass the tag through the owned menu slot");
+    active.store(false);
+    registeredUi = nullptr;
+    expect(VirtualFree(code, 0, MEM_RELEASE) != 0, "release executable Hide relay fixture");
+    expect(VirtualFree(memory, 0, MEM_RELEASE) != 0, "release fake UI address ranges");
+}
+
 void testSlots() {
     auto* memory = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     expect(memory != nullptr, "allocate fixture data");
@@ -164,6 +237,7 @@ void testSlots() {
     expect(protection.Protect == PAGE_READONLY, "protection restored on mismatch");
     expect(VirtualFree(memory, 0, MEM_RELEASE) != 0, "release fixture data");
     testCloseCall();
+    testHideDispatch();
     std::printf("%u Windows slot, close dispatch and forwarding checks passed\n", tests);
 }
 }

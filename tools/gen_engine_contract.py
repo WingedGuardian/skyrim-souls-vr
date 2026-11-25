@@ -50,6 +50,34 @@ def contract(engine):
             "struct Range { std::uintptr_t rva; std::span<const unsigned char> bytes; };"]
     text.append(f"constexpr std::uintptr_t containerMode=0x{mode_rva:x}, containerModeCheck=0x{mode_check:x};")
     text.append("constexpr unsigned char containerModeEntry[]={" + ",".join(map(str, mode_bytes)) + "};")
+    # The aligned Hide word surrounds mov rcx,rdi; call [rax+20]. The replacement
+    # keeps the last byte of the previous mov and first byte of the following cmp.
+    hide_word = 0xF1AA50
+    if pe.get_data(hide_word, 8).hex() != "d5488bcfff502083":
+        raise SystemExit("Unexpected native Hide dispatch")
+    for name in ("container", "barter", "gift"):
+        table, _ = TARGETS[name]
+        if pe.get_qword_at_rva(table + 0x28) != pe.OPTIONAL_HEADER.ImageBase + 0xF2A440:
+            raise SystemExit(f"Unexpected {name} AdvanceMovie slot")
+    text.extend([
+        "constexpr std::uintptr_t hideWord=0xf1aa50, hideCall=0xf1aa52;",
+        "constexpr std::uintptr_t movieAdvance=0xf2a440, movieAdvanceReturn=0xf1b6a7;",
+        "constexpr std::uintptr_t messageQueueTable=0x1865790;",
+        "constexpr std::uintptr_t containerHandle=0x30117e8, barterHandle=0x3011184;",
+        "constexpr std::uintptr_t giftGifter=0x3011ce8, giftReceiver=0x3011cec;",
+        "constexpr float unitsPerMeter=69.991249f;",
+    ])
+    close_ranges = [(0xF1AA12, 0x4e), (0xF1A8A6, 27), (0xF1B20B, 36),
+                    (0xF1B45C, 21), (0xF1B68E, 25), (0xF2A440, 32),
+                    (0x175A10, 0x147), (0xF1F210, 65), (0xF1F260, 65), (0xF1E640, 80), (0xF1E6B0, 96),
+                    (0x887D28, 6), (0x87C192, 6), (0x8A6072, 6)]
+    for rva, size in close_ranges:
+        data = pe.get_data(rva, size)
+        if len(data) != size:
+            raise SystemExit(f"Short auto-close range {rva:x}")
+        text.append(f"constexpr unsigned char closeCode{rva:x}[]={{" + ",".join(map(str, data)) + "};")
+    text.append("constexpr Range autoCloseRanges[]={" +
+                ",".join(f"{{0x{rva:x},closeCode{rva:x}}}" for rva, _ in close_ranges) + "};")
     for name, (table, handler) in TARGETS.items():
         entry = pe.get_data(handler, 24)
         if len(entry) != 24:
