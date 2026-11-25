@@ -94,6 +94,10 @@ Why config(){
             !readSwitch("InventoryMenu", true, menus.inventory) ||
             !readSwitch("MagicMenu", legacyMagic, menus.magic) ||
             !readSwitch("FavoritesMenu", true, menus.favorites) ||
+            !readSwitch("ContainerMenu", true, menus.container) ||
+            !readSwitch("BarterMenu", true, menus.barter) ||
+            !readSwitch("GiftMenu", true, menus.gift) ||
+            !readSwitch("Pickpocket", true, menus.pickpocket) ||
             !readSwitch("SkyUIControllerGate", true, skyuiControllerGate) ||
             !readSwitch("ChainForeignHandlers", true, chainForeignHandlers))
             return Why::configValue;

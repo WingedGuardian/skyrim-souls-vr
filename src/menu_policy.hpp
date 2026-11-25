@@ -4,11 +4,24 @@
 namespace controllerMenus {
 struct MenuSettings {
     bool selector{}, inventory{}, magic{}, favorites{};
+    bool container{}, barter{}, gift{}, pickpocket{};
 
     constexpr bool any() const noexcept {
-        return selector || inventory || magic || favorites;
+        return selector || inventory || magic || favorites || container || barter || gift || pickpocket;
     }
 };
+
+constexpr bool containerUnpauses(std::uint32_t mode, const MenuSettings& settings) noexcept {
+    switch (mode) {
+    case 0: // loot
+    case 1: // steal from a container
+        return settings.container;
+    case 2: // pickpocket
+        return settings.pickpocket;
+    default: // NPC mode or an unrecognized mode
+        return false;
+    }
+}
 
 enum class CloseAction { forget, keepWatching, restoreCached };
 constexpr CloseAction closeAction(bool cacheOwnsOpenedMenu, bool offStack, bool stackFlag) noexcept {

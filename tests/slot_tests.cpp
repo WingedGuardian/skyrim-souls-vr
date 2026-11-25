@@ -129,6 +129,22 @@ void testSlots() {
            favorites.original.load() == foreign && ownsPair(), "Favorites chains an existing handler");
     expect(exchangeSlot(favorites, &bridge<favorites>, foreign) && !ownsTarget<favorites>() && ownsPair(),
            "Favorites detects late ownership changes without affecting other menus");
+    auto checkIndependent = [&]<Target& target>(std::uintptr_t table, std::uintptr_t entry) {
+        target.vtable = table;
+        target.process = entry;
+        auto* address = static_cast<unsigned char*>(memory) + target.process;
+        expect(VirtualProtect(memory, 4096, PAGE_READWRITE, &previous) != 0, "prepare item menu fixture");
+        std::memcpy(address, target.entry.data(), target.entry.size());
+        slot(target) = reinterpret_cast<Process>(address);
+        expect(VirtualProtect(memory, 4096, PAGE_READONLY, &previous) != 0, "protect item menu fixture");
+        expect(publishIndividual<target>(false) && ownsTarget<target>() && ownsPair(),
+               "item menu publishes independently on matching stock handler");
+        expect(exchangeSlot(target, &bridge<target>, foreign) && !ownsTarget<target>() && ownsPair(),
+               "item menu detects late ownership changes");
+    };
+    checkIndependent.template operator()<container>(896, 1024);
+    checkIndependent.template operator()<barter>(1152, 1280);
+    checkIndependent.template operator()<gift>(1408, 1536);
     // BSFixedString's destructor calls Skyrim's string pool even for null. The fixture
     // constructs only an empty message and leaves its lifetime to this raw storage.
     alignas(RE::UIMessage) std::byte storage[sizeof(RE::UIMessage)]{};

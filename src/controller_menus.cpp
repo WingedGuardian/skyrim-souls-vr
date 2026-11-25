@@ -33,7 +33,11 @@ Target selector{"TweenMenu", selectorVtable, selectorProcess, selectorEntry};
 Target inventory{"InventoryMenu", inventoryVtable, inventoryProcess, inventoryEntry};
 Target magic{"MagicMenu", magicVtable, magicProcess, magicEntry};
 Target favorites{"FavoritesMenu", favoritesVtable, favoritesProcess, favoritesEntry};
+Target container{"ContainerMenu", containerVtable, containerProcess, containerEntry};
+Target barter{"BarterMenu", barterVtable, barterProcess, barterEntry};
+Target gift{"GiftMenu", giftVtable, giftProcess, giftEntry};
 bool paired{};
+MenuSettings configuredMenus{};
 std::uintptr_t image{};
 std::atomic<bool> active{};
 std::atomic_flag attempted{};
@@ -96,7 +100,7 @@ void __declspec(noinline) dispatchClose(EventSource* source, const RE::MenuOpenC
         event && !event->opening) {
         const auto* ui = lockedUi(GetCurrentThreadId());
         if (ui && ui == registeredUi && source == static_cast<EventSource*>(registeredUi)) {
-            for (auto* target : {&selector, &inventory, &magic, &favorites}) {
+            for (auto* target : {&selector, &inventory, &magic, &favorites, &container, &barter, &gift}) {
                 if (!target->openedIdentity || std::strcmp(event->menuName.c_str(), target->name)) continue;
                 // Native removal already consumed the pause bit. Resolve the cache
                 // afresh while both native locks are held, before dispatch can reenter.
@@ -205,7 +209,14 @@ __declspec(noinline) RE::UI_MESSAGE_RESULTS bridge(RE::IMenu* menu, RE::UIMessag
         const bool menuOffStack = offStack(*ui, menu);
         const auto* messageName = message.menu.c_str();
         const bool nameMatches = std::strcmp(messageName, target.name) == 0;
-        const bool ready = !ownedOpen && closeReady && menuOffStack;
+        bool ready = !ownedOpen && closeReady && menuOffStack;
+        if constexpr (&target == &container) {
+            // The validated native mode word is owned by this Show path.
+            if (ready && nameMatches && message.type == RE::UI_MESSAGE_TYPE::kShow) {
+                const auto mode = *reinterpret_cast<const std::uint32_t*>(image + containerMode);
+                ready = containerUnpauses(mode, configuredMenus);
+            }
+        }
         auto after = before;
         const auto action = applyShow(after, message.type.underlying(), static_cast<unsigned>(result),
                                       ready, nameMatches, true);
@@ -464,8 +475,23 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
     if (settings.favorites)
         record(publishIndividual<favorites>(chainForeign) ? "Enabled native FavoritesMenu Show and close\n"
                                                           : "FavoritesMenu stays stock\n");
-    active.store(ownsCloseCall() && (paired || selector.installed || inventory.installed ||
-                                    magic.installed || favorites.installed), std::memory_order_release);
+    configuredMenus = settings;
+    if (settings.container || settings.pickpocket) {
+        if (rangeMatches(image + containerModeCheck, containerModeEntry, sizeof(containerModeEntry)) &&
+            publishIndividual<container>(chainForeign))
+            record("Enabled native ContainerMenu Show and close for configured modes\n");
+        else
+            record("ContainerMenu stays stock\n");
+    }
+    if (settings.barter)
+        record(publishIndividual<barter>(chainForeign) ? "Enabled native BarterMenu Show and close\n"
+                                                       : "BarterMenu stays stock\n");
+    if (settings.gift)
+        record(publishIndividual<gift>(chainForeign) ? "Enabled native GiftMenu Show and close\n"
+                                                     : "GiftMenu stays stock\n");
+    active.store(ownsCloseCall() && (paired || selector.installed || inventory.installed || magic.installed ||
+                 favorites.installed || container.installed || barter.installed || gift.installed),
+                 std::memory_order_release);
 }
 
 bool isActive() noexcept { return active.load(std::memory_order_acquire); }

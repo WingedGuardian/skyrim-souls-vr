@@ -1,7 +1,8 @@
 # Skyrim Souls VR
 
 The 2.0 development build is an SKSE plugin for **Skyrim VR 1.4.15**. It has independent pause switches
-for the item selector (TweenMenu), Inventory, Magic, and Favorites. The latest release is 1.0.1.
+for the item selector (TweenMenu), Inventory, Magic, Favorites, Containers, Barter, Gift, and
+Pickpocketing. The latest release is 1.0.1.
 
 Skyrim VR only. The plugin checks the exact engine bytes it changes before it changes them; on any
 other executable, or when it cannot qualify a handler, it leaves the affected menus
@@ -11,7 +12,8 @@ stock and logs why in `SkyrimSoulsVR-controller-menus.log`.
 
 The released selector, Inventory, and Magic behavior passed headset testing, including repeated Magic
 and Inventory switching. Container and barter were checked for controller-input regressions.
-Favorites and the independent switches in this development build require in-game verification.
+The new menus and independent switches require in-game verification. Distance-based closing is
+still being qualified. Journal retains its stock pause behavior.
 
 ### SkyUI VR controller gate
 
@@ -50,6 +52,10 @@ TweenMenu=1
 InventoryMenu=1
 MagicMenu=1
 FavoritesMenu=1
+ContainerMenu=1
+BarterMenu=1
+GiftMenu=1
+Pickpocket=1
 ; SkyUI VR controller gate (default 1; only set 0 to diagnose)
 SkyUIControllerGate=1
 ; work alongside another plugin that already hooks one of these menus (0 = leave that menu stock)
@@ -57,8 +63,10 @@ ChainForeignHandlers=1
 ```
 
 For an older INI, `MagicUnpause` is used when `MagicMenu` is absent. An enabled older INI defaults
-Favorites to unpaused. To preserve stock Favorites behavior, add `FavoritesMenu=0`. When both
-selector and Inventory are enabled, their handler installation remains paired.
+the new menus to unpaused. Set any of their switches to `0` for stock behavior. When both selector
+and Inventory are enabled, their handler installation remains paired. `ContainerMenu` covers ordinary
+looting and container theft. `Pickpocket` controls the separate pickpocket mode of that menu. NPC and
+unrecognized modes keep stock behavior.
 
 Values are `0` or `1`. Comments go on their own line: a comment after a value makes the value invalid.
 Any invalid value is refused and the plugin stays inactive rather than guessing; `sksevr.log` then

@@ -48,11 +48,12 @@ LOADER_CASES = [  # (label, ini text, plugin loads, expected pools)
     ('chain-invalid', '[General]\nControllerMenus=1\nChainForeignHandlers=yes\n', False, 0),
     ('master-off', '[General]\nControllerMenus=0\nMagicMenu=1\nFavoritesMenu=1\n', True, 0),
     ('magic-explicit-off', '[General]\nControllerMenus=1\nMagicUnpause=1\nMagicMenu=0\n'
-     'TweenMenu=0\nInventoryMenu=0\nFavoritesMenu=0\n', True, 0),
+     'TweenMenu=0\nInventoryMenu=0\nFavoritesMenu=0\nContainerMenu=0\nBarterMenu=0\nGiftMenu=0\nPickpocket=0\n', True, 0),
     ('magic-explicit-on', '[General]\nControllerMenus=1\nMagicUnpause=0\nMagicMenu=1\n'
-     'TweenMenu=0\nInventoryMenu=0\nFavoritesMenu=0\n', True, 1),
+     'TweenMenu=0\nInventoryMenu=0\nFavoritesMenu=0\nContainerMenu=0\nBarterMenu=0\nGiftMenu=0\nPickpocket=0\n', True, 1),
 ]
-MENU_KEYS = ('TweenMenu', 'InventoryMenu', 'MagicMenu', 'FavoritesMenu')
+MENU_KEYS = ('TweenMenu', 'InventoryMenu', 'MagicMenu', 'FavoritesMenu',
+             'ContainerMenu', 'BarterMenu', 'GiftMenu', 'Pickpocket')
 LOADER_CASES += [
     (f'only-{enabled.lower()}', '[General]\nControllerMenus=1\n' +
      ''.join(f'{key}={int(key == enabled)}\n' for key in MENU_KEYS), True, 1)
