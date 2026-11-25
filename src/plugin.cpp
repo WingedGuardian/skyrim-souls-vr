@@ -3,13 +3,15 @@
 #include <Windows.h>
 #include <SimpleIni.h>
 #include "loader.hpp"
+#include "menu_policy.hpp"
 #include "native_phase.hpp"
 
 namespace soulsInventory::native {void configureInventory(bool enabled) noexcept;}
-namespace controllerMenus {void install(bool unpauseMagic, bool chainForeign) noexcept; bool isActive() noexcept;}
+namespace controllerMenus {void install(MenuSettings settings, bool chainForeign) noexcept; bool isActive() noexcept;}
 namespace skyuiGate {bool install(unsigned long startupThreadId) noexcept; void warnPlayer() noexcept;}
 namespace soulsLoader {namespace {
-bool useControllerMenus{}, magicUnpause{}, skyuiControllerGate{}, gateWarning{}, chainForeignHandlers{};
+controllerMenus::MenuSettings menus{};
+bool skyuiControllerGate{}, gateWarning{}, chainForeignHandlers{};
 unsigned long startupThreadId{};
 bool observeNormalPhase{},inventoryUnpause{};
 static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
@@ -31,10 +33,10 @@ bool pointerPrefix(const SKSE::LoadInterface* api) noexcept {
 }
 void message(SKSE::MessagingInterface::Message* msg) noexcept {
     if(!msg || !msg->sender || std::strcmp(msg->sender,"SKSE")){++ignored;return;}
-    if (useControllerMenus && skyuiControllerGate && msg->type == SKSE::MessagingInterface::kPostLoad)
+    if (menus.any() && skyuiControllerGate && msg->type == SKSE::MessagingInterface::kPostLoad)
         gateWarning = skyuiGate::install(startupThreadId);
-    if (useControllerMenus && msg->type == SKSE::MessagingInterface::kDataLoaded) {
-        controllerMenus::install(magicUnpause, chainForeignHandlers);
+    if (menus.any() && msg->type == SKSE::MessagingInterface::kDataLoaded) {
+        controllerMenus::install(menus, chainForeignHandlers);
         // SkyUI VR is loaded but the gate could not install, and the menus are unpaused: tell the player.
         if (gateWarning && controllerMenus::isActive()) skyuiGate::warnPlayer();
     }
@@ -79,23 +81,28 @@ Why config(){
     }
 #endif
     {
-        const auto* controller = ini.GetValue("General","ControllerMenus","0");
-        if(std::strcmp(controller,"0") && std::strcmp(controller,"1"))return Why::configValue;
-        useControllerMenus=!std::strcmp(controller,"1");
-        const auto* magic = ini.GetValue("General","MagicUnpause","0");
-        if(std::strcmp(magic,"0") && std::strcmp(magic,"1"))return Why::configValue;
-        magicUnpause=!std::strcmp(magic,"1");
-        // Default on: without it SkyUI VR can run menu script on a game job thread (see skyui_gate.cpp).
-        const auto* gate = ini.GetValue("General","SkyUIControllerGate","1");
-        if(std::strcmp(gate,"0") && std::strcmp(gate,"1"))return Why::configValue;
-        skyuiControllerGate=!std::strcmp(gate,"1");
-        // Default on: another plugin already hooking a menu handler is chained, not a reason to switch off.
-        const auto* chain = ini.GetValue("General","ChainForeignHandlers","1");
-        if(std::strcmp(chain,"0") && std::strcmp(chain,"1"))return Why::configValue;
-        chainForeignHandlers=!std::strcmp(chain,"1");
-        if(magicUnpause && !useControllerMenus)return Why::configValue;
+        const auto readSwitch = [&](const char* key, bool fallback, bool& result) {
+            const auto* value = ini.GetValue("General", key, fallback ? "1" : "0");
+            if (std::strcmp(value, "0") && std::strcmp(value, "1")) return false;
+            result = !std::strcmp(value, "1");
+            return true;
+        };
+        bool enabled{}, legacyMagic{};
+        if (!readSwitch("ControllerMenus", false, enabled) ||
+            !readSwitch("MagicUnpause", false, legacyMagic) ||
+            !readSwitch("TweenMenu", true, menus.selector) ||
+            !readSwitch("InventoryMenu", true, menus.inventory) ||
+            !readSwitch("MagicMenu", legacyMagic, menus.magic) ||
+            !readSwitch("FavoritesMenu", true, menus.favorites) ||
+            !readSwitch("SkyUIControllerGate", true, skyuiControllerGate) ||
+            !readSwitch("ChainForeignHandlers", true, chainForeignHandlers))
+            return Why::configValue;
+        // Preserve the legacy contradiction check when no explicit MagicMenu replaces it.
+        if (!enabled && legacyMagic && !ini.GetValue("General", "MagicMenu", nullptr))
+            return Why::configValue;
+        if (!enabled) menus = {};
 #ifdef SOULS_EXPERIMENTAL_INVENTORY
-        if(useControllerMenus && (inventoryUnpause || observeNormalPhase))return Why::configValue;
+        if(menus.any() && (inventoryUnpause || observeNormalPhase))return Why::configValue;
         if(inventoryUnpause && !observeNormalPhase)return Why::configValue;
 #endif
         return Why::none;
@@ -125,7 +132,7 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Load(const SKSE::LoadInterface*
         const auto object=api->QueryInterface<SKSE::ObjectInterface>(SKSE::LoadInterface::kObject);
         const auto* objects=reinterpret_cast<const SKSE::Impl::SKSEObjectInterface*>(object);
         if(objects && (!objects->GetDelayFunctorManager || !objects->GetObjectRegistry || !objects->GetPersistentObjectStorage))return refuse(Why::interfacePointer);
-        SKSE::Init(api,{.log=false,.trampoline=observeNormalPhase || useControllerMenus,.trampolineSize=128});
+        SKSE::Init(api,{.log=false,.trampoline=observeNormalPhase || menus.any(),.trampolineSize=128});
         if(SKSE::GetMessagingInterface()!=messaging)return refuse(Why::messaging);
         soulsInventory::native::configure(observeNormalPhase);
         soulsInventory::native::configureInventory(inventoryUnpause);

@@ -1,16 +1,17 @@
 # Skyrim Souls VR
 
-Version 1.0.1. An SKSE plugin for **Skyrim VR 1.4.15** that keeps the world running while the item selector
-(TweenMenu), Inventory and Magic menus are open, with stock VR controller input.
+The 2.0 development build is an SKSE plugin for **Skyrim VR 1.4.15**. It has independent pause switches
+for the item selector (TweenMenu), Inventory, Magic, and Favorites. The latest release is 1.0.1.
 
 Skyrim VR only. The plugin checks the exact engine bytes it changes before it changes them; on any
-other executable, or when another mod already owns one of those code paths, it leaves that menu
+other executable, or when it cannot qualify a handler, it leaves the affected menus
 stock and logs why in `SkyrimSoulsVR-controller-menus.log`.
 
 ## Status
 
-Selector, Inventory and Magic stay unpaused in headset play, including repeated Magic ↔ Inventory
-switching and container and barter menus.
+The released selector, Inventory, and Magic behavior passed headset testing, including repeated Magic
+and Inventory switching. Container and barter were checked for controller-input regressions.
+Favorites and the independent switches in this development build require in-game verification.
 
 ### SkyUI VR controller gate
 
@@ -42,15 +43,22 @@ Requires SKSEVR 2.0.12 and VR Address Library. With SkyUI VR, use SkyUI VR 1.2.2
 
 ```ini
 [General]
-; selector + Inventory unpaused (0 = plugin does nothing)
+; master switch (0 leaves all menus paused as in the stock game)
 ControllerMenus=1
-; Magic unpaused too (requires ControllerMenus=1)
-MagicUnpause=1
+; 1 keeps the world running while this menu is open
+TweenMenu=1
+InventoryMenu=1
+MagicMenu=1
+FavoritesMenu=1
 ; SkyUI VR controller gate (default 1; only set 0 to diagnose)
 SkyUIControllerGate=1
 ; work alongside another plugin that already hooks one of these menus (0 = leave that menu stock)
 ChainForeignHandlers=1
 ```
+
+For an older INI, `MagicUnpause` is used when `MagicMenu` is absent. An enabled older INI defaults
+Favorites to unpaused. To preserve stock Favorites behavior, add `FavoritesMenu=0`. When both
+selector and Inventory are enabled, their handler installation remains paired.
 
 Values are `0` or `1`. Comments go on their own line: a comment after a value makes the value invalid.
 Any invalid value is refused and the plugin stays inactive rather than guessing; `sksevr.log` then

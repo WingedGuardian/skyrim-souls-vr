@@ -2,6 +2,14 @@
 #include <cstdint>
 
 namespace controllerMenus {
+struct MenuSettings {
+    bool selector{}, inventory{}, magic{}, favorites{};
+
+    constexpr bool any() const noexcept {
+        return selector || inventory || magic || favorites;
+    }
+};
+
 enum class CloseAction { forget, keepWatching, restoreCached };
 constexpr CloseAction closeAction(bool cacheOwnsOpenedMenu, bool offStack, bool stackFlag) noexcept {
     if (!cacheOwnsOpenedMenu) return CloseAction::forget;

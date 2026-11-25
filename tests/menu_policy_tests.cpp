@@ -79,6 +79,18 @@ int main() {
         remove(magicFlags);
         check(count == 0 && (magicFlags & pauseBit), "magic closes to world and restores cached flag");
     }
+    // The verified Favorites constructor initializes 0xa401 before insertion.
+    unsigned favoritesFlags = 0xa401;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        insert(favoritesFlags, true);
+        check(count == 0 && favoritesFlags == 0xa440, "Favorites changes only pause ownership");
+        remove(favoritesFlags);
+        check(count == 0 && favoritesFlags == 0xa401, "Favorites close restores cached pause state");
+    }
+    insert(favoritesFlags, false);
+    check(count == 1, "disabled Favorites remains paused");
+    remove(favoritesFlags, false);
+    check(count == 0 && favoritesFlags == 0xa401, "disabled Favorites closes normally");
     std::printf("%u policy and handoff checks passed\n", checks);
 }
 

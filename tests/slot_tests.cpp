@@ -103,24 +103,45 @@ void testSlots() {
     expect(exchangeSlot(inventory, foreign, stock), "reset test owner");
     expect(publishPair() && !active && ownsPair(), "handlers alone do not enable any pause changes");
     active.store(true);
-    expect(!publishMagic(false) && ownsPair() && slot(magic) == foreign,
+    expect(!publishIndividual<magic>(false) && ownsPair() && slot(magic) == foreign,
            "foreign Magic handler with chaining off leaves Magic stock and the pair owned");
-    expect(publishMagic(true) && ownsPair() && slot(magic) == &bridge<magic> && magic.original.load() == foreign,
+    expect(publishIndividual<magic>(true) && ownsPair() && slot(magic) == &bridge<magic> && magic.original.load() == foreign,
            "chaining wraps the foreign Magic handler and forwards to it");
     expect(exchangeSlot(magic, &bridge<magic>, reinterpret_cast<Process>(magicAddress)), "restore fixture Magic stock slot");
-    expect(publishMagic(false) && ownsPair(), "publish independent Magic handler");
-    magicInstalled=true;
-    expect(ownsMagic(), "Magic ownership tracks the exact published handler");
-    expect(exchangeSlot(magic, &bridge<magic>, foreign) && !ownsMagic() && ownsPair(),
+    expect(publishIndividual<magic>(false) && ownsPair(), "publish independent Magic handler");
+    expect(ownsTarget<magic>(), "Magic ownership tracks the exact published handler");
+    expect(exchangeSlot(magic, &bridge<magic>, foreign) && !ownsTarget<magic>() && ownsPair(),
            "later Magic conflict leaves the accepted pair owned");
+    favorites.vtable = 384;
+    favorites.process = 640;
+    auto* favoritesAddress = static_cast<unsigned char*>(memory) + favorites.process;
+    const auto favoritesStock = reinterpret_cast<Process>(favoritesAddress);
+    expect(exchangeSlot(favorites, nullptr, favoritesStock), "set Favorites stock slot");
+    expect(!publishIndividual<favorites>(true) && ownsPair() && slot(favorites) == favoritesStock,
+           "Favorites handler byte mismatch cannot disturb its slot or the pair");
+    expect(VirtualProtect(memory, 4096, PAGE_READWRITE, &previous) != 0, "prepare valid Favorites bytes");
+    std::memcpy(favoritesAddress, favoritesEntry, sizeof(favoritesEntry));
+    expect(VirtualProtect(memory, 4096, PAGE_READONLY, &previous) != 0, "protect Favorites fixture");
+    expect(exchangeSlot(favorites, favoritesStock, foreign), "set Favorites foreign handler");
+    expect(!publishIndividual<favorites>(false) && ownsPair() && slot(favorites) == foreign,
+           "Favorites respects disabled foreign chaining");
+    expect(publishIndividual<favorites>(true) && ownsTarget<favorites>() &&
+           favorites.original.load() == foreign && ownsPair(), "Favorites chains an existing handler");
+    expect(exchangeSlot(favorites, &bridge<favorites>, foreign) && !ownsTarget<favorites>() && ownsPair(),
+           "Favorites detects late ownership changes without affecting other menus");
     // BSFixedString's destructor calls Skyrim's string pool even for null. The fixture
     // constructs only an empty message and leaves its lifetime to this raw storage.
     alignas(RE::UIMessage) std::byte storage[sizeof(RE::UIMessage)]{};
     auto& message = *::new (storage) RE::UIMessage{};
+    const auto favoriteResult = bridge<favorites>(nullptr, message);
+    expect(favoriteResult == RE::UI_MESSAGE_RESULTS::kIgnore, "Favorites forwards its foreign handler result");
     auto result = slot(inventory)(nullptr, message);
     expect(stockCalls == 1 && result == RE::UI_MESSAGE_RESULTS::kPassOn && GetLastError() == 171,
            "real bridge forwards exactly once with native result and last error");
     expect(exchangeSlot(selector, &bridge<selector>, foreign) && !ownsPair(), "late foreign owner detected");
+    paired = false;
+    inventory.installed = true;
+    expect(ownsTarget<inventory>() && !ownsTarget<selector>(), "Inventory alone only requires its own slot");
     expect(!exchangeSlot(selector, &bridge<selector>, stock) && slot(selector) == foreign,
            "never overwrite a late foreign owner");
     VirtualQuery(memory, &protection, sizeof(protection));

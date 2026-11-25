@@ -20,6 +20,8 @@ using Process = RE::UI_MESSAGE_RESULTS (*)(RE::IMenu*, RE::UIMessage&);
 struct Target {
     const char* name;
     std::uintptr_t vtable, process;
+    std::span<const unsigned char> entry;
+    bool installed{};
     std::atomic<Process> original{};
     std::atomic<unsigned> samples{};
     std::atomic_flag foreignCallerLogged{};
@@ -27,10 +29,11 @@ struct Target {
     // Accessed only under the engine's message locks. Never dereferenced.
     std::uintptr_t openedIdentity{};
 };
-Target selector{"TweenMenu", 0x1743F90, 0x8FD790};
-Target inventory{"InventoryMenu", 0x1738890, 0x8BA6B0};
-Target magic{"MagicMenu", magicVtable, magicProcess};
-bool magicInstalled{};
+Target selector{"TweenMenu", selectorVtable, selectorProcess, selectorEntry};
+Target inventory{"InventoryMenu", inventoryVtable, inventoryProcess, inventoryEntry};
+Target magic{"MagicMenu", magicVtable, magicProcess, magicEntry};
+Target favorites{"FavoritesMenu", favoritesVtable, favoritesProcess, favoritesEntry};
+bool paired{};
 std::uintptr_t image{};
 std::atomic<bool> active{};
 std::atomic_flag attempted{};
@@ -93,7 +96,7 @@ void __declspec(noinline) dispatchClose(EventSource* source, const RE::MenuOpenC
         event && !event->opening) {
         const auto* ui = lockedUi(GetCurrentThreadId());
         if (ui && ui == registeredUi && source == static_cast<EventSource*>(registeredUi)) {
-            for (auto* target : {&selector, &inventory, &magic}) {
+            for (auto* target : {&selector, &inventory, &magic, &favorites}) {
                 if (!target->openedIdentity || std::strcmp(event->menuName.c_str(), target->name)) continue;
                 // Native removal already consumed the pause bit. Resolve the cache
                 // afresh while both native locks are held, before dispatch can reenter.
@@ -158,7 +161,8 @@ bool prepareCloseCall() {
 }
 
 bool ownsPair() noexcept;
-bool ownsMagic() noexcept;
+template<Target& target>
+bool ownsTarget() noexcept;
 void describeOwner(char* text, std::size_t size, const void* address) noexcept;
 
 // Once per menu: a show message that did not come from the game's menu-open path (for example another
@@ -193,7 +197,7 @@ __declspec(noinline) RE::UI_MESSAGE_RESULTS bridge(RE::IMenu* menu, RE::UIMessag
     const DWORD thread = GetCurrentThreadId();
     const auto* ui = lockedUi(thread);
     // Only the verified stock insertion owns the strong menu reference and both UI locks.
-    const bool installed = &target == &magic ? ownsMagic() : ownsPair();
+    const bool installed = ownsTarget<target>();
     if (installed && ui && ui == registeredUi && *reinterpret_cast<const std::uintptr_t*>(menu) == image + target.vtable) {
         const auto before = menu->menuFlags.underlying();
         const bool ownedOpen = target.openedIdentity != 0;
@@ -236,8 +240,12 @@ bool ownsPair() noexcept {
            std::atomic_ref<Process>(slot(inventory)).load() == &bridge<inventory>;
 }
 
-bool ownsMagic() noexcept {
-    return magicInstalled && std::atomic_ref<Process>(slot(magic)).load() == &bridge<magic>;
+template<Target& target>
+bool ownsTarget() noexcept {
+    if constexpr (&target == &selector || &target == &inventory) {
+        if (paired) return ownsPair();
+    }
+    return target.installed && std::atomic_ref<Process>(slot(target)).load() == &bridge<target>;
 }
 
 bool exchangeSlot(Target& target, Process expected, Process next) noexcept {
@@ -316,14 +324,27 @@ Process chooseOriginal(Target& target, Process stock, bool chainForeign) noexcep
     return chainForeign && current ? current : nullptr;
 }
 
-bool publishMagic(bool chainForeign) noexcept {
-    const auto address = image + magic.process;
-    if (std::memcmp(reinterpret_cast<const void*>(address), magicEntry, sizeof(magicEntry)) != 0)
+bool rangeMatches(std::uintptr_t address, const unsigned char* bytes, std::size_t size) noexcept;
+
+bool bindOriginal(Target& target, bool chainForeign) noexcept {
+    const auto address = image + target.process;
+    if (!rangeMatches(address, target.entry.data(), target.entry.size())) {
+        char line[128]{};
+        std::snprintf(line, sizeof(line), "%s handler bytes differ; menu stays stock\n", target.name);
+        record(line);
         return false;
-    const auto original = chooseOriginal(magic, reinterpret_cast<Process>(address), chainForeign);
+    }
+    const auto original = chooseOriginal(target, reinterpret_cast<Process>(address), chainForeign);
     if (!original) return false;
-    magic.original.store(original, std::memory_order_release);
-    return exchangeSlot(magic, original, &bridge<magic>);
+    target.original.store(original, std::memory_order_release);
+    return true;
+}
+
+template<Target& target>
+bool publishIndividual(bool chainForeign) noexcept {
+    target.installed = bindOriginal(target, chainForeign) &&
+        exchangeSlot(target, target.original.load(), &bridge<target>);
+    return target.installed;
 }
 
 bool expectedImage(std::uintptr_t base) noexcept {
@@ -364,7 +385,8 @@ bool rangeMatches(std::uintptr_t address, const unsigned char* bytes, std::size_
 }
 }
 
-void install(bool unpauseMagic, bool chainForeign) noexcept {
+void install(MenuSettings settings, bool chainForeign) noexcept {
+    if (!settings.any()) return;
     if (attempted.test_and_set()) return;
     try {
         if (auto dir = SKSE::log::log_directory()) {
@@ -407,14 +429,6 @@ void install(bool unpauseMagic, bool chainForeign) noexcept {
     if (!exchangeSlot(inventory, reinterpret_cast<Process>(image + inventory.process), &testForeignHandler))
         record("TEST: could not plant the stand-in foreign Inventory handler\n");
 #endif
-    for (auto* target : {&selector, &inventory}) {
-        const auto original = chooseOriginal(*target, reinterpret_cast<Process>(image + target->process), chainForeign);
-        if (!original) {
-            record("Controller menus inactive (selector and Inventory are enabled together)\n");
-            return;
-        }
-        target->original.store(original, std::memory_order_release);
-    }
     registeredUi = *reinterpret_cast<RE::UI* const*>(image + 0x1F83200);
     if (!registeredUi) { record("UI unavailable at DataLoaded\n"); return; }
     try {
@@ -428,13 +442,30 @@ void install(bool unpauseMagic, bool chainForeign) noexcept {
         record("Could not prepare the native close bridge; controller menus inactive\n");
         return;
     }
-    if (!publishPair() || !ownsCloseCall()) return;
-    // Magic is optional. A foreign Magic handler leaves the accepted pair enabled.
-    if (unpauseMagic) magicInstalled = publishMagic(chainForeign);
-    active.store(true, std::memory_order_release);
-    record("Enabled native TweenMenu and InventoryMenu Show and close; stock UI scheduling\n");
-    if (unpauseMagic) record(magicInstalled ? "Enabled native MagicMenu Show and close\n" :
-                                            "MagicMenu native contract or handler differs; Magic stays stock\n");
+    if (!ownsCloseCall()) return;
+
+    if (settings.selector && settings.inventory) {
+        // Preserve atomic publication for the original pair when both are enabled.
+        if (bindOriginal(selector, chainForeign) && bindOriginal(inventory, chainForeign))
+            paired = publishPair();
+        record(paired ? "Enabled native TweenMenu and InventoryMenu Show and close; stock UI scheduling\n"
+                      : "Controller pair unavailable; TweenMenu and InventoryMenu stay stock\n");
+    } else {
+        if (settings.selector)
+            record(publishIndividual<selector>(chainForeign) ? "Enabled native TweenMenu Show and close\n"
+                                                              : "TweenMenu stays stock\n");
+        if (settings.inventory)
+            record(publishIndividual<inventory>(chainForeign) ? "Enabled native InventoryMenu Show and close\n"
+                                                               : "InventoryMenu stays stock\n");
+    }
+    if (settings.magic)
+        record(publishIndividual<magic>(chainForeign) ? "Enabled native MagicMenu Show and close\n"
+                                                      : "MagicMenu stays stock\n");
+    if (settings.favorites)
+        record(publishIndividual<favorites>(chainForeign) ? "Enabled native FavoritesMenu Show and close\n"
+                                                          : "FavoritesMenu stays stock\n");
+    active.store(ownsCloseCall() && (paired || selector.installed || inventory.installed ||
+                                    magic.installed || favorites.installed), std::memory_order_release);
 }
 
 bool isActive() noexcept { return active.load(std::memory_order_acquire); }
