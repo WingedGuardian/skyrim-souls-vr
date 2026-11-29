@@ -45,7 +45,13 @@ Target favorites{"FavoritesMenu", favoritesVtable, favoritesProcess, favoritesEn
 Target container{"ContainerMenu", containerVtable, containerProcess, containerEntry};
 Target barter{"BarterMenu", barterVtable, barterProcess, barterEntry};
 Target gift{"GiftMenu", giftVtable, giftProcess, giftEntry};
+Target book{"Book Menu", bookVtable, bookProcess, bookEntry};
+Target lockpicking{"Lockpicking Menu", lockpickingVtable, lockpickingProcess, lockpickingEntry};
+Target training{"Training Menu", trainingVtable, trainingProcess, trainingEntry};
+constexpr auto targets = std::array{&selector, &inventory, &magic, &favorites, &container, &barter, &gift,
+                                    &book, &lockpicking, &training};
 bool paired{};
+bool followerContract{};
 MenuSettings configuredMenus{};
 std::uint64_t hidePatch{};
 constexpr auto distanceMenus = std::array{&container, &barter, &gift};
@@ -111,7 +117,7 @@ void __declspec(noinline) dispatchClose(EventSource* source, const RE::MenuOpenC
         event && !event->opening) {
         const auto* ui = lockedUi(GetCurrentThreadId());
         if (ui && ui == registeredUi && source == static_cast<EventSource*>(registeredUi)) {
-            for (auto* target : {&selector, &inventory, &magic, &favorites, &container, &barter, &gift}) {
+            for (auto* target : targets) {
                 if (!target->openedIdentity || std::strcmp(event->menuName.c_str(), target->name)) continue;
                 // Native removal already consumed the pause bit. Resolve the cache
                 // afresh while both native locks are held, before dispatch can reenter.
@@ -177,6 +183,20 @@ bool prepareCloseCall() {
 
 bool ownsPair() noexcept;
 RE::RefHandle distanceTarget(const Target& target) noexcept;
+
+bool currentFollower() noexcept {
+    if (!followerContract) return false;
+    const auto handle = *reinterpret_cast<const RE::RefHandle*>(image + containerHandle);
+    if (!handle) return false;
+    const auto ref = RE::TESObjectREFR::LookupByHandle(handle);
+    if (!ref || ref.get() == RE::PlayerCharacter::GetSingleton() || ref->GetFormType() != RE::FormType::ActorCharacter)
+        return false;
+    // Use the same VR Actor word and bit as the native OpenInventory route.
+    const auto* actor = reinterpret_cast<const unsigned char*>(ref.get());
+    std::uint32_t flags{};
+    std::memcpy(&flags, actor + 0xe0, sizeof(flags));
+    return (flags & (1u << 26)) != 0;
+}
 template<Target& target>
 bool ownsTarget() noexcept;
 void describeOwner(char* text, std::size_t size, const void* address) noexcept;
@@ -230,11 +250,18 @@ __declspec(noinline) RE::UI_MESSAGE_RESULTS bridge(RE::IMenu* menu, RE::UIMessag
         const auto* messageName = message.menu.c_str();
         const bool nameMatches = std::strcmp(messageName, target.name) == 0;
         bool ready = !ownedOpen && closeReady && menuOffStack;
+        bool followerOpening = false;
         if constexpr (&target == &container) {
             // The validated native mode word is owned by this Show path.
             if (ready && nameMatches && message.type == RE::UI_MESSAGE_TYPE::kShow) {
                 const auto mode = *reinterpret_cast<const std::uint32_t*>(image + containerMode);
-                ready = containerUnpauses(mode, configuredMenus);
+                followerOpening = mode == 3 && configuredMenus.followerGear &&
+                    target.original.load(std::memory_order_acquire) == reinterpret_cast<Process>(image + containerProcess) &&
+                    currentFollower();
+                ready = containerUnpauses(mode, configuredMenus, followerOpening);
+                if (mode == 3 && configuredMenus.followerGear && target.samples.load(std::memory_order_relaxed) < 12)
+                    record(followerOpening ? "NPC gear exchange: native teammate verified\n"
+                                           : "NPC gear exchange: follower contract refused\n");
             }
         }
         auto after = before;
@@ -246,7 +273,7 @@ __declspec(noinline) RE::UI_MESSAGE_RESULTS bridge(RE::IMenu* menu, RE::UIMessag
                 if (target.advanceInstalled) {
                     target.distanceClose.begin();
                     target.nextDistanceSample = 0;
-                    target.handle = distanceTarget(target);
+                    target.handle = followerOpening ? 0 : distanceTarget(target);
                 }
             }
             menu->menuFlags.reset(RE::IMenu::Flag::kPausesGame);
@@ -741,7 +768,13 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
         record(publishIndividual<favorites>(chainForeign) ? "Enabled native FavoritesMenu Show and close\n"
                                                           : "FavoritesMenu stays stock\n");
     configuredMenus = settings;
-    if (settings.container || settings.pickpocket) {
+    if (settings.followerGear) {
+        followerContract = std::all_of(std::begin(followerRanges), std::end(followerRanges), [](Range range) {
+            return rangeMatches(image + range.rva, range.bytes.data(), range.bytes.size());
+        });
+        if (!followerContract) record("Follower gear native identity contract differs; follower gear stays stock\n");
+    }
+    if (settings.container || settings.pickpocket || followerContract) {
         if (rangeMatches(image + containerModeCheck, containerModeEntry, sizeof(containerModeEntry)) &&
             publishIndividual<container>(chainForeign))
             record("Enabled native ContainerMenu Show and close for configured modes\n");
@@ -754,10 +787,21 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
     if (settings.gift)
         record(publishIndividual<gift>(chainForeign) ? "Enabled native GiftMenu Show and close\n"
                                                      : "GiftMenu stays stock\n");
+    auto publishVerified = [&]<Target& target>(bool requested, Range flags) {
+        if (!requested) return;
+        const bool installed = rangeMatches(image + flags.rva, flags.bytes.data(), flags.bytes.size()) &&
+                               publishIndividual<target>(chainForeign);
+        char line[96]{};
+        std::snprintf(line, sizeof(line), "%s %s\n", target.name,
+                      installed ? "enabled for native Show and close" : "stays stock");
+        record(line);
+    };
+    publishVerified.operator()<book>(settings.book, bookFlags);
+    publishVerified.operator()<lockpicking>(settings.lockpicking, lockpickingFlags);
+    publishVerified.operator()<training>(settings.training, trainingFlags);
     installDistance();
-    active.store(ownsCloseCall() && (paired || selector.installed || inventory.installed || magic.installed ||
-                 favorites.installed || container.installed || barter.installed || gift.installed),
-                 std::memory_order_release);
+    const bool installed = std::any_of(targets.begin(), targets.end(), [](auto* target) { return target->installed; });
+    active.store(ownsCloseCall() && (paired || installed), std::memory_order_release);
 }
 
 bool isActive() noexcept { return active.load(std::memory_order_acquire); }

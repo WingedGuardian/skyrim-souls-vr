@@ -19,6 +19,15 @@ TARGETS = {
     "container": (0x1730F38, 0x8879C0),
     "barter": (0x172EBF0, 0x87C000),
     "gift": (0x17354F0, 0x8A5EE0),
+    "book": (0x172F8A0, 0x8819C0),
+    "lockpicking": (0x1739F70, 0x8C3E10),
+    "training": (0x17437C8, 0x8FB660),
+}
+# Native constructors initialize these flag words before the Show dispatcher.
+CONSTRUCTOR_FLAGS = {
+    "book": (0x881699, 0x1389),
+    "lockpicking": (0x8C3A16, 0x181),
+    "training": (0x8FB376, 0x409),
 }
 STOCK_ENGINE = '28fbe6abe4c221c6c9131737fbe8b86ea81638e69f62d9fdb9cbaa653186a0ab'
 
@@ -50,6 +59,20 @@ def contract(engine):
             "struct Range { std::uintptr_t rva; std::span<const unsigned char> bytes; };"]
     text.append(f"constexpr std::uintptr_t containerMode=0x{mode_rva:x}, containerModeCheck=0x{mode_check:x};")
     text.append("constexpr unsigned char containerModeEntry[]={" + ",".join(map(str, mode_bytes)) + "};")
+    # OpenInventory checks the Actor form type and teammate bit before calling the
+    # native ContainerMenu opener with mode 3. The opener stores handle and mode.
+    follower_ranges = (
+        ('followerActor', 0x317D5B, 0x2E),
+        ('followerTarget', 0x889ABC, 0x16),
+        ('followerDisplay', 0x887ABA, 7),
+    )
+    for name, rva, size in follower_ranges:
+        raw = pe.get_data(rva, size)
+        if len(raw) != size:
+            raise SystemExit(f"Short {name} range")
+        text.append(f"constexpr unsigned char {name}Entry[]={{" + ",".join(map(str, raw)) + "};")
+    text.append("constexpr Range followerRanges[]={" +
+                ",".join(f"{{0x{rva:x},{name}Entry}}" for name, rva, _ in follower_ranges) + "};")
     # The aligned Hide word surrounds mov rcx,rdi; call [rax+20]. The replacement
     # keeps the last byte of the previous mov and first byte of the following cmp.
     hide_word = 0xF1AA50
@@ -78,6 +101,12 @@ def contract(engine):
         text.append(f"constexpr unsigned char closeCode{rva:x}[]={{" + ",".join(map(str, data)) + "};")
     text.append("constexpr Range autoCloseRanges[]={" +
                 ",".join(f"{{0x{rva:x},closeCode{rva:x}}}" for rva, _ in close_ranges) + "};")
+    for name, (rva, flags) in CONSTRUCTOR_FLAGS.items():
+        data = pe.get_data(rva, 7)
+        if data[0] != 0xC7 or data[2] != 0x1C or int.from_bytes(data[3:], 'little') != flags:
+            raise SystemExit(f"Unexpected {name} constructor flags")
+        text.append(f"constexpr unsigned char {name}FlagsEntry[]={{" + ",".join(map(str, data)) + "};")
+        text.append(f"constexpr Range {name}Flags{{0x{rva:x},{name}FlagsEntry}};")
     for name, (table, handler) in TARGETS.items():
         entry = pe.get_data(handler, 24)
         if len(entry) != 24:

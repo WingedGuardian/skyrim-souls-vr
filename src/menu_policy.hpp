@@ -6,21 +6,25 @@ namespace controllerMenus {
 struct MenuSettings {
     bool selector{}, inventory{}, magic{}, favorites{};
     bool container{}, barter{}, gift{}, pickpocket{};
+    bool book{}, lockpicking{}, training{}, followerGear{};
     float autoCloseDistance{3.0f};
 
     constexpr bool any() const noexcept {
-        return selector || inventory || magic || favorites || container || barter || gift || pickpocket;
+        return selector || inventory || magic || favorites || container || barter || gift || pickpocket ||
+               book || lockpicking || training || followerGear;
     }
 };
 
-constexpr bool containerUnpauses(std::uint32_t mode, const MenuSettings& settings) noexcept {
+constexpr bool containerUnpauses(std::uint32_t mode, const MenuSettings& settings, bool verifiedFollower) noexcept {
     switch (mode) {
     case 0: // loot
     case 1: // steal from a container
         return settings.container;
     case 2: // pickpocket
         return settings.pickpocket;
-    default: // NPC mode or an unrecognized mode
+    case 3: // NPC inventory exchange
+        return settings.followerGear && verifiedFollower;
+    default:
         return false;
     }
 }

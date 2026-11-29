@@ -58,7 +58,7 @@ LOADER_CASES = [  # (label, ini text, plugin loads, expected pools)
      'TweenMenu=0\nInventoryMenu=0\nFavoritesMenu=0\nContainerMenu=0\nBarterMenu=0\nGiftMenu=0\nPickpocket=0\n', True, 1),
 ]
 MENU_KEYS = ('TweenMenu', 'InventoryMenu', 'MagicMenu', 'FavoritesMenu',
-             'ContainerMenu', 'BarterMenu', 'GiftMenu', 'Pickpocket')
+             'ContainerMenu', 'BarterMenu', 'GiftMenu', 'Pickpocket', 'BookMenu', 'LockpickingMenu', 'TrainingMenu', 'FollowerGear')
 LOADER_CASES += [
     (f'only-{enabled.lower()}', '[General]\nControllerMenus=1\n' +
      ''.join(f'{key}={int(key == enabled)}\n' for key in MENU_KEYS), True, 1)

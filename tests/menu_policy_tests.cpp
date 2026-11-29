@@ -99,14 +99,33 @@ int main() {
         remove(transactionFlags);
         check(count == 0 && transactionFlags == 0xa489, "item menu restores its cached pause flag");
     }
-    for (unsigned switches = 0; switches < 4; ++switches) {
+    for (unsigned switches = 0; switches < 8; ++switches) {
         MenuSettings settings{};
         settings.container = (switches & 1) != 0;
         settings.pickpocket = (switches & 2) != 0;
-        check(containerUnpauses(0, settings) == settings.container, "loot uses ContainerMenu");
-        check(containerUnpauses(1, settings) == settings.container, "container theft uses ContainerMenu");
-        check(containerUnpauses(2, settings) == settings.pickpocket, "pickpocket has its own switch");
-        check(!containerUnpauses(3, settings) && !containerUnpauses(255, settings), "other container modes stay stock");
+        settings.followerGear = (switches & 4) != 0;
+        for (bool follower : {false, true}) {
+            check(containerUnpauses(0, settings, follower) == settings.container, "loot uses ContainerMenu");
+            check(containerUnpauses(1, settings, follower) == settings.container, "container theft uses ContainerMenu");
+            check(containerUnpauses(2, settings, follower) == settings.pickpocket, "pickpocket has its own switch");
+            check(containerUnpauses(3, settings, follower) == (settings.followerGear && follower),
+                  "NPC gear needs both its own switch and a verified follower");
+            check(!containerUnpauses(255, settings, follower), "unrecognized modes stay stock");
+        }
+    }
+    // Constructor flags from the verified VR handlers.
+    for (const unsigned stock : {0x1389u, 0x181u, 0x409u}) {
+        unsigned flags = stock;
+        for (unsigned pass = 0; pass < 2; ++pass) {
+            insert(flags, true);
+            check(count == 0 && flags == ((stock & ~pauseBit) | onStackBit), "new menu leaves only pause ownership changed");
+            remove(flags);
+            check(count == 0 && flags == stock, "new menu restores cached pause state");
+        }
+        insert(flags, false);
+        check(count == 1 && (flags & pauseBit), "disabled new menu stays paused");
+        remove(flags, false);
+        check(count == 0 && flags == stock, "disabled new menu closes with stock flags");
     }
     DistanceClose distance;
     distance.begin();

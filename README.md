@@ -2,7 +2,8 @@
 
 The 2.0 development build is an SKSE plugin for **Skyrim VR 1.4.15**. It has independent pause switches
 for the item selector (TweenMenu), Inventory, Magic, Favorites, Containers, Barter, Gift, and
-Pickpocketing. The latest release is 1.0.1.
+Pickpocketing. The next development pass adds opt-in switches for book reading, lockpicking,
+training and follower gear sharing.
 
 Skyrim VR only. The plugin checks the exact engine bytes it changes before it changes them; on any
 other executable, or when it cannot qualify a handler, it leaves the affected menus
@@ -12,8 +13,10 @@ stock and logs why in `SkyrimSoulsVR-controller-menus.log`.
 
 The released selector, Inventory, and Magic behavior passed headset testing, including repeated Magic
 and Inventory switching. Container and barter were checked for controller-input regressions.
-The new menus, their independent switches, and distance-based closing require in-game verification.
-Journal retains its stock pause behavior.
+Merchant unpausing and pickpocket walk-away closing passed headset testing. Walk-away closing for
+ordinary containers, merchants, and gifts still needs headset verification. Books, lockpicking,
+training, and follower gear sharing need in-game acceptance before these switches are enabled in a
+release. Journal/settings/MCM and confirmation and tutorial popups still use stock pause behavior.
 
 ### SkyUI VR controller gate
 
@@ -56,6 +59,11 @@ ContainerMenu=1
 BarterMenu=1
 GiftMenu=1
 Pickpocket=1
+; Development switches. Keep off outside a test until in-game acceptance is complete.
+BookMenu=0
+LockpickingMenu=0
+TrainingMenu=0
+FollowerGear=0
 ; Distance in metres (0 disables distance-based closing)
 AutoCloseDistance=3.0
 ; SkyUI VR controller gate (default 1; only set 0 to diagnose)
@@ -67,14 +75,16 @@ ChainForeignHandlers=1
 For an older INI, `MagicUnpause` is used when `MagicMenu` is absent. An enabled older INI defaults
 the new menus to unpaused. Set any of their switches to `0` for stock behavior. When both selector
 and Inventory are enabled, their handler installation remains paired. `ContainerMenu` covers ordinary
-looting and container theft. `Pickpocket` controls the separate pickpocket mode of that menu. NPC and
-unrecognized modes keep stock behavior.
+looting and container theft. `Pickpocket` controls the separate pickpocket mode. `FollowerGear`
+covers native NPC gear exchange when the selected actor is verified as the player's teammate. Other
+NPC inventory opens and unrecognized modes keep stock behavior. The four development switches
+default to off when omitted from an older INI.
 
 Auto-close applies to enabled Containers, Barter, Gift and Pickpocketing. It arms after the player
 comes within range of the current target. An opening with an unresolved or ambiguous target keeps
 its normal manual close. A queued close is canceled if the target changes, the player returns within
 range, or the menu has since reopened. An unsupported native close path leaves auto-close inactive
-and logs the reason.
+and logs the reason. Follower gear sharing uses normal manual close.
 
 Values are `0` or `1`. Comments go on their own line: a comment after a value makes the value invalid.
 Any invalid value is refused and the plugin stays inactive rather than guessing; `sksevr.log` then

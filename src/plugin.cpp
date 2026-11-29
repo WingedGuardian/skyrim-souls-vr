@@ -99,6 +99,10 @@ Why config(){
             !readSwitch("BarterMenu", true, menus.barter) ||
             !readSwitch("GiftMenu", true, menus.gift) ||
             !readSwitch("Pickpocket", true, menus.pickpocket) ||
+            !readSwitch("BookMenu", false, menus.book) ||
+            !readSwitch("LockpickingMenu", false, menus.lockpicking) ||
+            !readSwitch("TrainingMenu", false, menus.training) ||
+            !readSwitch("FollowerGear", false, menus.followerGear) ||
             !readSwitch("SkyUIControllerGate", true, skyuiControllerGate) ||
             !readSwitch("ChainForeignHandlers", true, chainForeignHandlers))
             return Why::configValue;
