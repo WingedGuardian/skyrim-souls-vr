@@ -113,7 +113,11 @@ def main():
                     help='vcpkg "installed" dir, or a "packages" dir with <pkg>_x64-windows-static-md folders')
     ap.add_argument('--vs-version', help='vswhere version range, e.g. "[17.0,18.0)" for Visual Studio 2022')
     ap.add_argument('--toolset', help='MSVC toolset for vcvars, e.g. 14.44 (1.0 was built with 14.44.35207)')
+    ap.add_argument('--journal-probe', action='store_true',
+                    help='build a separate non-release Journal browse probe')
     args = ap.parse_args()
+    output = OUT / 'journal-probe' if args.journal_probe else OUT
+    probe_define = ['/DSOULS_JOURNAL_PROBE=1'] if args.journal_probe else []
 
     env = msvc_environment(args.vs_version, args.toolset)
     print(f'MSVC {env["VCToolsVersion"]} from {env.get("VSINSTALLDIR", "?")}')
@@ -122,13 +126,13 @@ def main():
             for name in ['spdlog.lib', 'fmt.lib', 'DirectXTK.lib']}
     if None in libs.values():
         raise SystemExit('missing vcpkg libraries: ' + ', '.join(k for k, v in libs.items() if v is None))
-    OUT.mkdir(exist_ok=True)
+    output.mkdir(parents=True, exist_ok=True)
 
     cxx = ['/nologo', '/c', '/Brepro', '/std:c++latest', '/O2', '/W4', '/WX', '/EHsc', '/MD', '/utf-8', '/Zc:tlsGuards',
            '/Zc:preprocessor', '/Zc:__cplusplus', '/DENABLE_SKYRIM_VR=1', '/DNOMINMAX', '/DWINVER=0x0602',
            '/D_WIN32_WINNT=0x0602', '/DSPDLOG_COMPILED_LIB', '/DSPDLOG_FMT_EXTERNAL', f'/I{SRC}',
            f'/external:I{args.commonlib / "include"}', f'/external:I{args.commonlib / "extern/openvr/headers"}',
-           *[f'/external:I{d}' for d in includes], '/external:W0']
+           *[f'/external:I{d}' for d in includes], '/external:W0', *probe_define]
     # Header paths end up in log/assert strings; map them to fixed names so the DLL does not
     # depend on (or reveal) where CommonLibSSE-NG and vcpkg are on the building machine.
     # (/d1trimfile strips the prefix from __FILE__ and std::source_location; /pathmap does not.)
@@ -144,45 +148,51 @@ def main():
             if not found:
                 raise SystemExit(f'{exe} not found on the MSVC PATH')
             exe = found
-        result = subprocess.run([str(exe), *[str(c) for c in cmd]], cwd=OUT, env=env, capture_output=True, text=True,
+        result = subprocess.run([str(exe), *[str(c) for c in cmd]], cwd=output, env=env, capture_output=True, text=True,
                                 errors='replace', creationflags=NO_WINDOW)
-        (OUT / f'{label}.log').write_text(result.stdout + result.stderr, encoding='utf-8')
+        (output / f'{label}.log').write_text(result.stdout + result.stderr, encoding='utf-8')
         if result.returncode:
             raise SystemExit(f'{label} failed ({result.returncode}):\n{(result.stdout + result.stderr)[-3000:]}')
         return result.stdout
 
     for unit in DLL_UNITS:
-        run(f'compile-{unit}', 'cl.exe', *cxx, f'/Fo{OUT / (unit + ".obj")}', SRC / f'{unit}.cpp')
-    run('rc-version', 'rc.exe', '/nologo', f'/fo{OUT / "version.res"}', SRC / 'version.rc')
-    dll = OUT / 'SkyrimSoulsVRInventory.dll'
-    run('link-dll', 'link.exe', '/DLL', *link, f'/OUT:{dll}', *[OUT / f'{u}.obj' for u in DLL_UNITS],
-        OUT / 'version.res')
+        run(f'compile-{unit}', 'cl.exe', *cxx, f'/Fo{output / (unit + ".obj")}', SRC / f'{unit}.cpp')
+    run('rc-version', 'rc.exe', '/nologo', f'/fo{output / "version.res"}', SRC / 'version.rc')
+    dll = output / 'SkyrimSoulsVRInventory.dll'
+    run('link-dll', 'link.exe', '/DLL', *link, f'/OUT:{dll}', *[output / f'{u}.obj' for u in DLL_UNITS],
+        output / 'version.res')
 
     tests = {}
     # Native runtime tests (exercise the inventory runtime and owned-close objects of the DLL itself).
-    run('compile-native_tests', 'cl.exe', *cxx, f'/I{TESTS}', f'/Fo{OUT / "native_tests.obj"}', TESTS / 'native_tests.cpp')
-    run('link-native_tests', 'link.exe', *link, '/SUBSYSTEM:CONSOLE', f'/OUT:{OUT / "native_tests.exe"}',
-        OUT / 'native_tests.obj', OUT / 'inventory_runtime.obj', OUT / 'owned_inventory_close.obj')
-    tests['native'] = run('run-native_tests', OUT / 'native_tests.exe', OUT / 'native_tests-owned.log').strip()
+    run('compile-native_tests', 'cl.exe', *cxx, f'/I{TESTS}', f'/Fo{output / "native_tests.obj"}', TESTS / 'native_tests.cpp')
+    run('link-native_tests', 'link.exe', *link, '/SUBSYSTEM:CONSOLE', f'/OUT:{output / "native_tests.exe"}',
+        output / 'native_tests.obj', output / 'inventory_runtime.obj', output / 'owned_inventory_close.obj')
+    tests['native'] = run('run-native_tests', output / 'native_tests.exe', output / 'native_tests-owned.log').strip()
     for name in ['inventory_policy_tests', 'config_loader_host', 'slot_tests', 'gate_membership_tests']:
-        run(f'compile-{name}', 'cl.exe', *cxx, f'/I{TESTS}', f'/Fo{OUT / (name + ".obj")}', TESTS / f'{name}.cpp')
-        run(f'link-{name}', 'link.exe', *link, '/SUBSYSTEM:CONSOLE', f'/OUT:{OUT / (name + ".exe")}', OUT / f'{name}.obj')
-    tests['inventory_policy'] = run('run-inventory_policy_tests', OUT / 'inventory_policy_tests.exe').strip()
-    tests['slots'] = run('run-slot_tests', OUT / 'slot_tests.exe').strip()
-    tests['gate_membership'] = run('run-gate_membership_tests', OUT / 'gate_membership_tests.exe').strip()
-    run('compile-menu_policy_tests', 'cl.exe', '/nologo', '/std:c++20', '/W4', '/WX', '/EHsc', f'/I{SRC}',
-        f'/Fe{OUT / "menu_policy_tests.exe"}', f'/Fo{OUT / "menu_policy_tests.obj"}', TESTS / 'menu_policy_tests.cpp')
-    tests['menu_policy'] = run('run-menu_policy_tests', OUT / 'menu_policy_tests.exe').strip()
+        run(f'compile-{name}', 'cl.exe', *cxx, f'/I{TESTS}', f'/Fo{output / (name + ".obj")}', TESTS / f'{name}.cpp')
+        run(f'link-{name}', 'link.exe', *link, '/SUBSYSTEM:CONSOLE', f'/OUT:{output / (name + ".exe")}', output / f'{name}.obj')
+    tests['inventory_policy'] = run('run-inventory_policy_tests', output / 'inventory_policy_tests.exe').strip()
+    tests['slots'] = run('run-slot_tests', output / 'slot_tests.exe').strip()
+    tests['gate_membership'] = run('run-gate_membership_tests', output / 'gate_membership_tests.exe').strip()
+    run('compile-menu_policy_tests', 'cl.exe', '/nologo', '/std:c++20', '/W4', '/WX', '/EHsc', *probe_define, f'/I{SRC}',
+        f'/Fe{output / "menu_policy_tests.exe"}', f'/Fo{output / "menu_policy_tests.obj"}', TESTS / 'menu_policy_tests.cpp')
+    tests['menu_policy'] = run('run-menu_policy_tests', output / 'menu_policy_tests.exe').strip()
     run('compile-skyui_gate_tests', 'cl.exe', '/nologo', '/std:c++20', '/W4', '/WX', '/EHsc', f'/I{SRC}',
-        f'/Fe{OUT / "skyui_gate_tests.exe"}', f'/Fo{OUT / "skyui_gate_tests.obj"}', TESTS / 'skyui_gate_tests.cpp')
-    tests['skyui_gate'] = run('run-skyui_gate_tests', OUT / 'skyui_gate_tests.exe').strip()
+        f'/Fe{output / "skyui_gate_tests.exe"}', f'/Fo{output / "skyui_gate_tests.obj"}', TESTS / 'skyui_gate_tests.cpp')
+    tests['skyui_gate'] = run('run-skyui_gate_tests', output / 'skyui_gate_tests.exe').strip()
 
     # Loader configuration cases: the real DLL is loaded by a host process with each INI.
     ini = dll.with_suffix('.ini')
     loader = {}
-    for label, text, loads, pools in LOADER_CASES:
+    journal_only = '[General]\nControllerMenus=1\n' + ''.join(f'{key}=0\n' for key in MENU_KEYS)
+    probe_cases = [
+        ('journal-probe-on', journal_only + 'JournalProbe=1\n', True, int(args.journal_probe)),
+        ('journal-probe-off', journal_only + 'JournalProbe=0\n', True, 0),
+        ('journal-probe-invalid', journal_only + 'JournalProbe=yes\n', not args.journal_probe, 0),
+    ]
+    for label, text, loads, pools in LOADER_CASES + probe_cases:
         ini.write_text(text)
-        result = json.loads(run(f'loader-{label}', OUT / 'config_loader_host.exe',
+        result = json.loads(run(f'loader-{label}', output / 'config_loader_host.exe',
                                 'valid-config' if loads else 'bad-config', dll))
         if bool(result['load']) != loads or result['pools'] != pools:
             raise SystemExit(f'loader case {label}: expected load={loads} pools={pools}, got {result}')
@@ -191,8 +201,8 @@ def main():
 
     report = {'dll': dll.name, 'dll_sha256': sha256(dll), 'msvc': env['VCToolsVersion'],
               'windows_sdk': env.get('WindowsSDKVersion', '').strip('\\'), 'tests': tests, 'loader_cases': loader,
-              'commonlib_lib_sha256': sha256(args.commonlib_lib)}
-    (OUT / 'build-report.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+              'commonlib_lib_sha256': sha256(args.commonlib_lib), 'journal_probe': args.journal_probe}
+    (output / 'build-report.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
     print(json.dumps(report, indent=2))
 
 

@@ -22,12 +22,14 @@ TARGETS = {
     "book": (0x172F8A0, 0x8819C0),
     "lockpicking": (0x1739F70, 0x8C3E10),
     "training": (0x17437C8, 0x8FB660),
+    "journal": (0x174E278, 0x92D350),
 }
 # Native constructors initialize these flag words before the Show dispatcher.
 CONSTRUCTOR_FLAGS = {
     "book": (0x881699, 0x1389),
     "lockpicking": (0x8C3A16, 0x181),
     "training": (0x8FB376, 0x409),
+    "journal": (0x92D23B, 0x40F2B),
 }
 STOCK_ENGINE = '28fbe6abe4c221c6c9131737fbe8b86ea81638e69f62d9fdb9cbaa653186a0ab'
 
@@ -105,14 +107,22 @@ def contract(engine):
         data = pe.get_data(rva, 7)
         if data[0] != 0xC7 or data[2] != 0x1C or int.from_bytes(data[3:], 'little') != flags:
             raise SystemExit(f"Unexpected {name} constructor flags")
+        if name == "journal":
+            text.append("#ifdef SOULS_JOURNAL_PROBE")
         text.append(f"constexpr unsigned char {name}FlagsEntry[]={{" + ",".join(map(str, data)) + "};")
         text.append(f"constexpr Range {name}Flags{{0x{rva:x},{name}FlagsEntry}};")
+        if name == "journal":
+            text.append("#endif")
     for name, (table, handler) in TARGETS.items():
         entry = pe.get_data(handler, 24)
         if len(entry) != 24:
             raise SystemExit(f"Short {name} handler range")
+        if name == "journal":
+            text.append("#ifdef SOULS_JOURNAL_PROBE")
         text.append(f"constexpr std::uintptr_t {name}Vtable=0x{table:x}, {name}Process=0x{handler:x};")
         text.append(f"constexpr unsigned char {name}Entry[]={{" + ",".join(map(str, entry)) + "};")
+        if name == "journal":
+            text.append("#endif")
     for rva, length in ranges:
         data = pe.get_data(rva, length)
         if len(data) != length:

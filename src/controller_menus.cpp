@@ -48,8 +48,22 @@ Target gift{"GiftMenu", giftVtable, giftProcess, giftEntry};
 Target book{"Book Menu", bookVtable, bookProcess, bookEntry};
 Target lockpicking{"Lockpicking Menu", lockpickingVtable, lockpickingProcess, lockpickingEntry};
 Target training{"Training Menu", trainingVtable, trainingProcess, trainingEntry};
+#ifdef SOULS_JOURNAL_PROBE
+Target journal{"Journal Menu", journalVtable, journalProcess, journalEntry};
+
+bool onJournalProbeDesktop() noexcept {
+    const auto desktop = GetThreadDesktop(GetCurrentThreadId());
+    std::array<wchar_t, 256> name{};
+    return desktop && GetUserObjectInformationW(desktop, UOI_NAME, name.data(), sizeof(name), nullptr) &&
+           journalProbeDesktop(name.data());
+}
+#endif
 constexpr auto targets = std::array{&selector, &inventory, &magic, &favorites, &container, &barter, &gift,
-                                    &book, &lockpicking, &training};
+                                    &book, &lockpicking, &training
+#ifdef SOULS_JOURNAL_PROBE
+                                    , &journal
+#endif
+};
 bool paired{};
 bool followerContract{};
 MenuSettings configuredMenus{};
@@ -103,7 +117,12 @@ CloseAction restoreCached(Target& target, const RE::UI& ui, const RE::MenuOpenCl
                           *reinterpret_cast<const std::uintptr_t*>(menu) == image + target.vtable;
         const auto decision = closeAction(ours, ours && offStack(ui, menu),
                                            ours && menu->menuFlags.all(RE::IMenu::Flag::kOnStack));
-        if (decision == CloseAction::restoreCached) menu->menuFlags.set(RE::IMenu::Flag::kPausesGame);
+        if (decision == CloseAction::restoreCached) {
+            menu->menuFlags.set(RE::IMenu::Flag::kPausesGame);
+#ifdef SOULS_JOURNAL_PROBE
+            if (&target == &journal) menu->menuFlags.set(RE::IMenu::Flag::kFreezeFrameBackground);
+#endif
+        }
         return decision;
     }
     return CloseAction::forget;
@@ -265,8 +284,15 @@ __declspec(noinline) RE::UI_MESSAGE_RESULTS bridge(RE::IMenu* menu, RE::UIMessag
             }
         }
         auto after = before;
+#ifdef SOULS_JOURNAL_PROBE
+        const auto action = &target == &journal
+            ? applyJournalProbe(after, message.type.underlying(), static_cast<unsigned>(result),
+                                 ready, nameMatches, true, ui->numPausesGame)
+            : applyShow(after, message.type.underlying(), static_cast<unsigned>(result), ready, nameMatches, true);
+#else
         const auto action = applyShow(after, message.type.underlying(), static_cast<unsigned>(result),
                                       ready, nameMatches, true);
+#endif
         if (action == Decision::changed) {
             target.openedIdentity = reinterpret_cast<std::uintptr_t>(menu);
             if constexpr (&target == &container || &target == &barter || &target == &gift) {
@@ -277,6 +303,9 @@ __declspec(noinline) RE::UI_MESSAGE_RESULTS bridge(RE::IMenu* menu, RE::UIMessag
                 }
             }
             menu->menuFlags.reset(RE::IMenu::Flag::kPausesGame);
+#ifdef SOULS_JOURNAL_PROBE
+            if constexpr (&target == &journal) menu->menuFlags.reset(RE::IMenu::Flag::kFreezeFrameBackground);
+#endif
         }
         if (target.samples.fetch_add(1, std::memory_order_relaxed) < 12) {
             char line[256]{};
@@ -799,6 +828,16 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
     publishVerified.operator()<book>(settings.book, bookFlags);
     publishVerified.operator()<lockpicking>(settings.lockpicking, lockpickingFlags);
     publishVerified.operator()<training>(settings.training, trainingFlags);
+#ifdef SOULS_JOURNAL_PROBE
+    if (settings.journalProbe) {
+        const bool verified = rangeMatches(image + journalFlags.rva, journalFlags.bytes.data(), journalFlags.bytes.size());
+        if (!onJournalProbeDesktop())
+            record("Journal Menu probe requires the private background desktop; stock pause retained\n");
+        else
+            record(verified && publishIndividual<journal>(false) ? "Journal Menu enabled for an isolated browse probe\n"
+                                                                  : "Journal Menu probe refused; stock pause retained\n");
+    }
+#endif
     installDistance();
     const bool installed = std::any_of(targets.begin(), targets.end(), [](auto* target) { return target->installed; });
     active.store(ownsCloseCall() && (paired || installed), std::memory_order_release);

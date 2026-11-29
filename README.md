@@ -93,6 +93,10 @@ reports the plugin as incompatible during load. Logs are in
 `SkyrimSoulsVR-skyui-gate.log` (the gate logs poll and delivery counts, and whether deliveries held the engine's UI locks, every 30 s; the previous session's copy is kept as
 `SkyrimSoulsVR-skyui-gate.previous.log`).
 
+## Journal browse probe
+
+The optional `--journal-probe` build goes to `build/journal-probe/`. Its opt-in `JournalProbe=1` setting applies only to the private background test desktop and an exact, stock Journal opening with no paused parent. Use it for open, observe, and close checks through the owned headless client. Save, load, quit, settings changes, and MCM interaction are outside this probe's test scope. The ordinary build has no Journal probe behavior.
+
 ## Building
 
 1. Build CommonLibSSE-NG (alandtse) at commit `729c75cdae6d9917a62e4175e369d71ba3e94a52`, with hde64 from

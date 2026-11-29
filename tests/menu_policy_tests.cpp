@@ -127,6 +127,33 @@ int main() {
         remove(flags, false);
         check(count == 0 && flags == stock, "disabled new menu closes with stock flags");
     }
+#ifdef SOULS_JOURNAL_PROBE
+    check(journalProbeDesktop(L"CodexVR_7c9"), "private desktop permits the probe");
+    check(!journalProbeDesktop(L"Default") && !journalProbeDesktop(L"CodexVR_") && !journalProbeDesktop(L""),
+          "ordinary or unknown desktop refuses probe activation");
+    for (const unsigned result : {0u, 2u}) {
+        unsigned flags = journalStockFlags;
+        check(applyJournalProbe(flags, 1, result, true, true, true, 0) == Decision::changed,
+              "known initial Journal Show is admitted");
+        check(flags == (journalStockFlags & ~journalClearedFlags), "Journal changes only its two verified flags");
+    }
+    for (const unsigned stock : {journalStockFlags | onStackBit, journalStockFlags | 0x1000000u,
+                                 journalStockFlags & ~0x20u, journalStockFlags & ~pauseBit}) {
+        unsigned flags = stock;
+        check(applyJournalProbe(flags, 1, 0, true, true, true, 0) == Decision::forwarded && flags == stock,
+              "Journal unfamiliar state forwarded unchanged");
+    }
+    for (unsigned mask = 0; mask < 8; ++mask) {
+        unsigned flags = journalStockFlags;
+        check(applyJournalProbe(flags, 1, 0, mask & 1, mask & 2, mask & 4, mask == 7) == Decision::forwarded
+                  && flags == journalStockFlags, "Journal requires all ownership checks and no paused parent");
+    }
+    unsigned journalFlags = journalStockFlags;
+    check(applyJournalProbe(journalFlags, 3, 0, true, true, true, 0) == Decision::forwarded
+              && journalFlags == journalStockFlags, "Journal Hide is forwarded unchanged");
+    check(applyJournalProbe(journalFlags, 1, 1, true, true, true, 0) == Decision::ignoredShow
+              && journalFlags == journalStockFlags, "Journal ignored Show is forwarded unchanged");
+#endif
     DistanceClose distance;
     distance.begin();
     check(!distance.observe(220, 210) && !distance.armed, "remote initial open does not arm");

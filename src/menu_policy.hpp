@@ -1,15 +1,24 @@
 #pragma once
 #include <cmath>
 #include <cstdint>
+#ifdef SOULS_JOURNAL_PROBE
+#include <string_view>
+#endif
 
 namespace controllerMenus {
 struct MenuSettings {
     bool selector{}, inventory{}, magic{}, favorites{};
     bool container{}, barter{}, gift{}, pickpocket{};
     bool book{}, lockpicking{}, training{}, followerGear{};
+#ifdef SOULS_JOURNAL_PROBE
+    bool journalProbe{};
+#endif
     float autoCloseDistance{3.0f};
 
     constexpr bool any() const noexcept {
+#ifdef SOULS_JOURNAL_PROBE
+        if (journalProbe) return true;
+#endif
         return selector || inventory || magic || favorites || container || barter || gift || pickpocket ||
                book || lockpicking || training || followerGear;
     }
@@ -81,5 +90,24 @@ constexpr Decision applyShow(std::uint32_t& flags, unsigned message, unsigned re
     flags &= ~pauseBit;
     return Decision::changed;
 }
+
+#ifdef SOULS_JOURNAL_PROBE
+constexpr bool journalProbeDesktop(std::wstring_view name) noexcept {
+    constexpr std::wstring_view prefix = L"CodexVR_";
+    return name.size() > prefix.size() && name.starts_with(prefix);
+}
+constexpr std::uint32_t journalStockFlags = 0x40f2b;
+constexpr std::uint32_t journalClearedFlags = pauseBit | 0x20;
+constexpr Decision applyJournalProbe(std::uint32_t& flags, unsigned message, unsigned result,
+                                     bool stockInsertion, bool matchesMenu, bool ownsLocks,
+                                     std::uint32_t stackPauses) noexcept {
+    // Restrict the experiment to the known initial Journal state with no paused parent.
+    if (flags != journalStockFlags || stackPauses != 0) return Decision::forwarded;
+    auto candidate = flags & ~0x20u;
+    const auto decision = applyShow(candidate, message, result, stockInsertion, matchesMenu, ownsLocks);
+    if (decision == Decision::changed) flags = candidate;
+    return decision;
+}
+#endif
 }
 

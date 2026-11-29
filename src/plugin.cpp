@@ -106,6 +106,9 @@ Why config(){
             !readSwitch("SkyUIControllerGate", true, skyuiControllerGate) ||
             !readSwitch("ChainForeignHandlers", true, chainForeignHandlers))
             return Why::configValue;
+#ifdef SOULS_JOURNAL_PROBE
+        if (!readSwitch("JournalProbe", false, menus.journalProbe)) return Why::configValue;
+#endif
         const auto* distance = ini.GetValue("General", "AutoCloseDistance", "3.0");
         const auto* end = distance + std::strlen(distance);
         const auto parsed = std::from_chars(distance, end, menus.autoCloseDistance, std::chars_format::general);
