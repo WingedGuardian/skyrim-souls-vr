@@ -14,9 +14,10 @@ stock and logs why in `SkyrimSoulsVR-controller-menus.log`.
 The released selector, Inventory, and Magic behavior passed headset testing, including repeated Magic
 and Inventory switching. Container and barter were checked for controller-input regressions.
 Merchant unpausing and pickpocket walk-away closing passed headset testing. Walk-away closing for
-ordinary containers, merchants, and gifts still needs headset verification. Books, lockpicking,
-training, and follower gear sharing need in-game acceptance before these switches are enabled in a
-release. Journal/settings/MCM and confirmation and tutorial popups still use stock pause behavior.
+ordinary containers, merchants, and gifts still needs headset verification. The development build's
+native Book Menu opened, advanced world time, and closed in a headless test. Physical book activation,
+lockpicking, training, and follower gear sharing still need headset acceptance. Journal/settings/MCM
+and confirmation and tutorial popups use stock pause behavior in the ordinary build.
 
 ### SkyUI VR controller gate
 
