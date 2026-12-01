@@ -42,6 +42,7 @@ MENU_TRACE_RANGES = {
     "bookTraceRanges": [(0x881A25, 30), (0x57C9B0, 31)],
     "lockpickingTraceRanges": [(0x8C3ED8, 35)],
     "traceDispatchRanges": [(0xF1B1B1, 40)],
+    "stickOwnershipRanges": [(0xF1AF3A, 80), (0xF1B06F, 29), (0xF1D000, 40)],
 }
 STOCK_ENGINE = '28fbe6abe4c221c6c9131737fbe8b86ea81638e69f62d9fdb9cbaa653186a0ab'
 

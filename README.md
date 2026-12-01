@@ -17,8 +17,9 @@ Merchant unpausing and pickpocket walk-away closing passed headset testing. Walk
 ordinary containers, merchants, and gifts still needs headset verification. The development build's
 native Book Menu opened, advanced world time, and closed in a headless test. Headset testing found
 that Books and Lockpicking can stall before becoming usable. Lockpicking also showed incorrect
-motion and minigame behavior. Both switches default to off. Training and follower gear sharing still
-need headset acceptance. Journal/settings/MCM and confirmation and tutorial popups use stock pause
+motion and minigame behavior. The experimental switches now keep the stock pause for openings
+whose native initialization is incomplete. Both switches default to off. Training and follower gear
+sharing still need headset acceptance. Journal/settings/MCM and confirmation and tutorial popups use stock pause
 behavior by default.
 
 ### SkyUI VR controller gate
@@ -102,9 +103,16 @@ The same DLL supports the ordinary menu options and the Journal diagnostics. Bot
 
 Leave `JournalBrowseExperiment=0` for a stock-input trace. Set it to `1` in a separate run of the same DLL to enable the guarded unpausing experiment. Both modes accept the normal Windows desktop (`Default`) and toolkit private test desktops. To isolate Journal, set the other menu switches to zero. The experiment requires an exact stock opening with no paused parent.
 
+`SuppressJumpAndCrouchInMenus=1` enables experimental VR stick protection. It affects only the
+qualified gameplay jump and crouch handlers while a Souls-unpaused menu owns controller input.
+Normal menu scrolling continues. A stick that triggered suppression must return to center before
+the same stick can trigger the gameplay action after closing the menu. The controller-menus log
+reports installation and protection separately for both handlers. This switch defaults off pending
+headset acceptance.
+
 The headset browse experiment confirmed visible world motion. Face-button behavior, settings, MCM, and save/load/quit are unqualified, and Journal stays paused by default.
 
-`MenuDiagnostics=1` enables bounded observation of Book and Lockpicking native Show and Update, signed Lockpicking stick input, and the native jump and crouch stick callbacks while Journal or Inventory is open. It also requires `ControllerMenus=1` and defaults off. A Book sample records the native startup state and whether a page texture exists. A Lockpicking sample records the current and expected initialization thread, initialization state, and native pick and lock angles. The traces can run with stock or experimental menu flags and forward the original input and message calls. A jump or crouch latch transition shows native handler state and should be compared with visible gameplay. Use the same DLL and controller settings in both comparisons.
+`MenuDiagnostics=1` enables bounded observation of Book and Lockpicking native Show and Update, signed Lockpicking stick input, and the native jump and crouch stick callbacks while Journal, Inventory, or a Container Menu is open. It also requires `ControllerMenus=1` and defaults off. A Book sample records the native startup state and whether a page texture exists. A Lockpicking sample records the current and expected initialization thread, initialization state, and native pick and lock angles. The traces can run with stock or experimental menu flags and forward the original input and message calls. A jump or crouch latch transition shows native handler state and should be compared with visible gameplay. Use the same DLL and controller settings in both comparisons.
 
 ## Building
 

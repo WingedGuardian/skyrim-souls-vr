@@ -258,10 +258,14 @@ struct BookTrace {
     unsigned texture;
 };
 
-BookTrace readBookTrace(const RE::IMenu* menu) noexcept {
+int servingThreadState() noexcept {
     const auto* state = *reinterpret_cast<void* const*>(image + 0x2feb130);
+    return state ? traceRead<int>(state, 0x74) : -1;
+}
+
+BookTrace readBookTrace(const RE::IMenu* menu) noexcept {
     // These are the two operands of the native Book startup predicate.
-    return {state ? traceRead<int>(state, 0x74) : -1, unsigned(traceRead<void*>(menu, 0x80) != nullptr)};
+    return {servingThreadState(), unsigned(traceRead<void*>(menu, 0x80) != nullptr)};
 }
 
 struct LockTrace {
@@ -365,6 +369,18 @@ __declspec(noinline) RE::UI_MESSAGE_RESULTS bridge(RE::IMenu* menu, RE::UIMessag
         const auto* messageName = message.menu.c_str();
         const bool nameMatches = std::strcmp(messageName, target.name) == 0;
         bool ready = !ownedOpen && closeReady && menuOffStack;
+        // The stock pause keeps the native initialization path eligible. Do not
+        // unpause an opening that still lacks the state that makes it usable.
+        if constexpr (&target == &book || &target == &lockpicking) {
+            if (ready && nameMatches && message.type == RE::UI_MESSAGE_TYPE::kShow) {
+                const bool initialized = &target == &book ? readBookTrace(menu).texture != 0
+                                                         : readLockTrace(menu).initialized != 0;
+                if (!initialized && target.samples.load(std::memory_order_relaxed) < 12)
+                    record(&target == &book ? "Book startup incomplete; stock pause retained\n"
+                                           : "Lockpicking startup incomplete; stock pause retained\n");
+                ready = initialized;
+            }
+        }
         bool followerOpening = false;
         if constexpr (&target == &container) {
             // The validated native mode word is owned by this Show path.
@@ -523,18 +539,20 @@ std::atomic<bool> traceJournalInput{};
 
 template<class Event>
 bool observeJournalInput(RE::MenuEventHandler* handler, Event* event) {
-    const auto result = originalJournalInput<Event>.load(std::memory_order_acquire)(handler, event);
+    const auto original = originalJournalInput<Event>.load(std::memory_order_acquire);
     if (!traceJournalInput.load(std::memory_order_acquire) || !event ||
         event->GetEventType() != RE::INPUT_EVENT_TYPE::kButton ||
         journalButtonSamples<Event>.fetch_add(1, std::memory_order_relaxed) >= 64)
-        return result;
+        return original(handler, event);
 
+    const auto jobs = servingThreadState();
+    const auto result = original(handler, event);
     const auto outgoing = GetLastError();
     const auto* button = static_cast<const RE::ButtonEvent*>(event);
     char line[192]{};
     std::snprintf(line, sizeof(line),
-                  "Journal input %s tid=%lu device=%u id=%u down=%u up=%u action=\"%.48s\" result=%u\n",
-                  std::is_same_v<Event, RE::InputEvent> ? "CanProcess" : "ProcessButton", GetCurrentThreadId(),
+                  "Journal input %s tid=%lu jobs=%d device=%u id=%u down=%u up=%u action=\"%.48s\" result=%u\n",
+                  std::is_same_v<Event, RE::InputEvent> ? "CanProcess" : "ProcessButton", GetCurrentThreadId(), jobs,
                   static_cast<unsigned>(button->GetDevice()), button->GetIDCode(), unsigned(button->IsDown()),
                   unsigned(button->IsUp()), button->QUserEvent().c_str(), unsigned(result));
     record(line);
@@ -543,7 +561,10 @@ bool observeJournalInput(RE::MenuEventHandler* handler, Event* event) {
 }
 
 bool installJournalInputTrace() noexcept {
-    if (!rangeMatches(image + journalCanProcessCode.rva, journalCanProcessCode.bytes.data(),
+    // Journal shares the serving-thread predicate recorded by the Book contract.
+    constexpr auto predicate = bookTraceRanges[1];
+    if (!rangeMatches(image + predicate.rva, predicate.bytes.data(), predicate.bytes.size()) ||
+        !rangeMatches(image + journalCanProcessCode.rva, journalCanProcessCode.bytes.data(),
                       journalCanProcessCode.bytes.size()) ||
         !rangeMatches(image + journalProcessButtonCode.rva, journalProcessButtonCode.bytes.data(),
                       journalProcessButtonCode.bytes.size()))
@@ -575,10 +596,21 @@ bool installJournalInputTrace() noexcept {
 
 template<class Function>
 bool publishTrace(std::uintptr_t slotRva, Range code, Function observer) noexcept {
-    if (!rangeMatches(image + code.rva, code.bytes.data(), code.bytes.size())) return false;
+    if (!rangeMatches(image + code.rva, code.bytes.data(), code.bytes.size())) {
+        char line[96]{};
+        std::snprintf(line, sizeof(line), "Input handler bytes differ at RVA 0x%llx\n",
+                      static_cast<unsigned long long>(code.rva));
+        record(line);
+        return false;
+    }
     auto& slot = *reinterpret_cast<Function*>(image + slotRva);
     const auto original = reinterpret_cast<Function>(image + code.rva);
-    return exchangePointer(slot, original, observer);
+    if (exchangePointer(slot, original, observer)) return true;
+    char line[96]{};
+    std::snprintf(line, sizeof(line), "Input slot could not be published at RVA 0x%llx\n",
+                  static_cast<unsigned long long>(slotRva));
+    record(line);
+    return false;
 }
 
 TraceCadence lockInputSamples{};
@@ -609,32 +641,79 @@ bool observeLockInput(RE::MenuEventHandler* handler, RE::ThumbstickEvent* event)
 
 class StickTraceMenus final : public RE::BSTEventSink<RE::MenuOpenCloseEvent> {
 public:
-    RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* event, EventSource*) override {
+    RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* event, EventSource* source) override {
         if (event) {
             const auto* name = event->menuName.c_str();
-            const unsigned bit = !std::strcmp(name, journal.name) ? 1u : !std::strcmp(name, inventory.name) ? 2u : 0u;
+            unsigned bit{};
+            if (!std::strcmp(name, journal.name)) bit = 1;
+            if (!std::strcmp(name, inventory.name)) bit = 2;
+            if (!std::strcmp(name, container.name)) bit = 4;
             if (bit && event->opening) open.fetch_or(bit, std::memory_order_relaxed);
             if (bit && !event->opening) open.fetch_and(~bit, std::memory_order_relaxed);
         }
+        if (protectJump.load(std::memory_order_relaxed) || protectSneak.load(std::memory_order_relaxed))
+            ownsGameplayInput.store(event && ownsControllerInput(source), std::memory_order_release);
         return RE::BSEventNotifyControl::kContinue;
     }
 
     std::atomic<unsigned> open{};
+    std::atomic<bool> ownsGameplayInput{};
+    std::atomic<bool> trace{}, protectJump{}, protectSneak{};
+
+private:
+    static bool ownsControllerInput(EventSource* source) noexcept {
+        if (!active.load(std::memory_order_acquire) || source != static_cast<EventSource*>(registeredUi))
+            return false;
+        const auto* ui = lockedUi(GetCurrentThreadId());
+        if (!ui || ui != registeredUi || ui->numPausesGame) return false;
+        // The verified stock insertion orders the stack by depth, with the
+        // winning menu at the back. HUD-style overlays can leave context alone.
+        for (auto index = ui->menuStack.size(); index;) {
+            const auto* menu = ui->menuStack[--index].get();
+            if (!menu || !menu->menuFlags.all(RE::IMenu::Flag::kOnStack)) continue;
+            const auto identity = reinterpret_cast<std::uintptr_t>(menu);
+            if (std::any_of(targets.begin(), targets.end(), [identity](const Target* target) {
+                    return target->openedIdentity == identity;
+                }))
+                return true;
+            if (menu->UsesMenuContext()) return false;
+        }
+        return false;
+    }
 };
 
 StickTraceMenus stickTraceMenus;
 using PlayerStick = void (*)(RE::PlayerInputHandler*, RE::ThumbstickEvent*, RE::PlayerControlsData*);
 template<bool Jump>
 TraceCadence playerStickSamples{};
+template<bool Jump>
+std::array<std::atomic<bool>, 12> waitForNeutral{};
+
+template<bool Jump>
+bool suppressPlayerStick(const RE::ThumbstickEvent& event) noexcept {
+    const auto device = static_cast<unsigned>(event.GetDevice());
+    const auto id = event.GetIDCode();
+    if (device < 3 || device > 8 || (id != 0x0b && id != 0x0c)) return false;
+    auto& waiting = waitForNeutral<Jump>[(device - 3) * 2 + (id - 0x0b)];
+    const bool owns = stickTraceMenus.ownsGameplayInput.load(std::memory_order_acquire);
+    const auto action = gameplayStickAction(owns, waiting.load(std::memory_order_relaxed), Jump, event.yValue);
+    if (action != StickAction::forward)
+        waiting.store(action == StickAction::suppress, std::memory_order_relaxed);
+    return action == StickAction::suppress;
+}
 
 template<bool Jump>
 void observePlayerStick(RE::PlayerInputHandler* handler, RE::ThumbstickEvent* event, RE::PlayerControlsData* data) {
     constexpr auto code = Jump ? jumpThumbstickCode : sneakThumbstickCode;
     const auto original = reinterpret_cast<PlayerStick>(image + code.rva);
+    const bool protect = (Jump ? stickTraceMenus.protectJump : stickTraceMenus.protectSneak)
+        .load(std::memory_order_acquire);
+    const bool suppressed = protect && event && suppressPlayerStick<Jump>(*event);
     const auto menus = stickTraceMenus.open.load(std::memory_order_relaxed);
     const auto tick = GetTickCount64();
-    if (!menus || !event || !playerStickSamples<Jump>.take(tick, 125)) {
-        original(handler, event, data);
+    if (!stickTraceMenus.trace.load(std::memory_order_relaxed) ||
+        !menus || !event || !playerStickSamples<Jump>.take(tick, 125)) {
+        if (!suppressed) original(handler, event, data);
         return;
     }
     const auto device = static_cast<unsigned>(event->GetDevice());
@@ -642,12 +721,12 @@ void observePlayerStick(RE::PlayerInputHandler* handler, RE::ThumbstickEvent* ev
     const auto y = event->yValue;
     // Both native handlers use this byte to remember stick activation until neutral.
     const auto before = traceRead<unsigned char>(handler, 0x11);
-    original(handler, event, data);
+    if (!suppressed) original(handler, event, data);
     const auto outgoing = GetLastError();
     const auto after = traceRead<unsigned char>(handler, 0x11);
     char line[160]{};
-    std::snprintf(line, sizeof(line), "%s stick tick=%llu menus=%u device=%u x=%+.3f y=%+.3f latch=%u->%u\n",
-                  Jump ? "Jump" : "Sneak", tick, menus, device, x, y, unsigned(before), unsigned(after));
+    std::snprintf(line, sizeof(line), "%s stick tick=%llu menus=%u device=%u x=%+.3f y=%+.3f latch=%u->%u blocked=%u\n",
+                  Jump ? "Jump" : "Sneak", tick, menus, device, x, y, unsigned(before), unsigned(after), unsigned(suppressed));
     record(line);
     SetLastError(outgoing);
 }
@@ -1019,21 +1098,31 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
                    ? "Journal input trace enabled for native admission and button dispatch\n"
                    : "Journal input trace refused; stock input retained\n");
     }
-    if (settings.menuDiagnostics) {
-        if (onJournalProbeDesktop()) {
-            installProcessTrace<book>(settings.book, bookTraceRanges, chainForeign);
-            installProcessTrace<lockpicking>(settings.lockpicking, lockpickingTraceRanges, chainForeign);
-            const bool lock = publishTrace(lockpickingThumbstickSlot, lockpickingThumbstickCode, &observeLockInput);
-            const bool jump = publishTrace(jumpThumbstickSlot, jumpThumbstickCode, &observePlayerStick<true>);
-            const bool sneak = publishTrace(sneakThumbstickSlot, sneakThumbstickCode, &observePlayerStick<false>);
-            if (jump || sneak) registeredUi->AddEventSink(&stickTraceMenus);
-            char line[136]{};
-            std::snprintf(line, sizeof(line), "Stick trace publication: Lockpicking=%u Jump=%u Sneak=%u\n",
-                          unsigned(lock), unsigned(jump), unsigned(sneak));
-            record(line);
-        } else {
-            record("Menu diagnostics refused on this desktop\n");
+    const bool diagnose = settings.menuDiagnostics && onJournalProbeDesktop();
+    if (diagnose) {
+        installProcessTrace<book>(settings.book, bookTraceRanges, chainForeign);
+        installProcessTrace<lockpicking>(settings.lockpicking, lockpickingTraceRanges, chainForeign);
+        record(publishTrace(lockpickingThumbstickSlot, lockpickingThumbstickCode, &observeLockInput)
+                   ? "Lockpicking input trace installed\n" : "Lockpicking input trace refused\n");
+    } else if (settings.menuDiagnostics) {
+        record("Menu diagnostics refused on this desktop\n");
+    }
+    const bool protect = settings.suppressJumpAndCrouch && settings.any() && matchesTraceRanges(stickOwnershipRanges);
+    if (settings.suppressJumpAndCrouch && settings.any() && !protect)
+        record("Stick protection refused: native menu event ownership differs\n");
+    if (protect || diagnose) {
+        const bool jump = publishTrace(jumpThumbstickSlot, jumpThumbstickCode, &observePlayerStick<true>);
+        const bool sneak = publishTrace(sneakThumbstickSlot, sneakThumbstickCode, &observePlayerStick<false>);
+        if (jump || sneak) {
+            registeredUi->AddEventSink(&stickTraceMenus);
+            stickTraceMenus.trace.store(diagnose, std::memory_order_relaxed);
+            stickTraceMenus.protectJump.store(protect && jump, std::memory_order_release);
+            stickTraceMenus.protectSneak.store(protect && sneak, std::memory_order_release);
         }
+        char line[136]{};
+        std::snprintf(line, sizeof(line), "Stick handlers installed Jump=%u Sneak=%u; protected Jump=%u Sneak=%u\n",
+                      unsigned(jump), unsigned(sneak), unsigned(protect && jump), unsigned(protect && sneak));
+        record(line);
     }
     if (!settings.any()) return;
     try {
@@ -1098,8 +1187,14 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
                       installed ? "enabled for native Show and close" : "stays stock");
         record(line);
     };
-    publishVerified.operator()<book>(settings.book, bookFlags);
-    publishVerified.operator()<lockpicking>(settings.lockpicking, lockpickingFlags);
+    if (settings.book && !matchesTraceRanges(bookTraceRanges))
+        record("Book initialization contract differs; Book stays stock\n");
+    else
+        publishVerified.operator()<book>(settings.book, bookFlags);
+    if (settings.lockpicking && !matchesTraceRanges(lockpickingTraceRanges))
+        record("Lockpicking initialization contract differs; Lockpicking stays stock\n");
+    else
+        publishVerified.operator()<lockpicking>(settings.lockpicking, lockpickingFlags);
     publishVerified.operator()<training>(settings.training, trainingFlags);
     if (settings.journalBrowseExperiment) {
         const bool verified = rangeMatches(image + journalFlags.rva, journalFlags.bytes.data(), journalFlags.bytes.size());

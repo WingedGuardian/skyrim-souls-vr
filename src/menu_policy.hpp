@@ -9,6 +9,7 @@ struct MenuSettings {
     bool container{}, barter{}, gift{}, pickpocket{};
     bool book{}, lockpicking{}, training{}, followerGear{};
     bool journalBrowseExperiment{}, journalInputTrace{}, menuDiagnostics{};
+    bool suppressJumpAndCrouch{};
     float autoCloseDistance{3.0f};
 
     constexpr bool any() const noexcept {
@@ -29,6 +30,16 @@ constexpr bool containerUnpauses(std::uint32_t mode, const MenuSettings& setting
     default:
         return false;
     }
+}
+
+enum class StickAction { forward, rearm, suppress };
+
+inline StickAction gameplayStickAction(bool menuOwnsInput, bool waitsForNeutral, bool jump, float y) noexcept {
+    if (!std::isfinite(y)) return StickAction::forward;
+    if (std::abs(y) < 0.25f) return StickAction::rearm;
+    if (waitsForNeutral || (menuOwnsInput && (jump ? y > 0.85f : y < -0.85f)))
+        return StickAction::suppress;
+    return StickAction::forward;
 }
 
 struct DistanceClose {

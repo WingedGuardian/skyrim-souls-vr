@@ -106,6 +106,7 @@ Why config(){
             !readSwitch("JournalBrowseExperiment", false, menus.journalBrowseExperiment) ||
             !readSwitch("JournalInputTrace", false, menus.journalInputTrace) ||
             !readSwitch("MenuDiagnostics", false, menus.menuDiagnostics) ||
+            !readSwitch("SuppressJumpAndCrouchInMenus", false, menus.suppressJumpAndCrouch) ||
             !readSwitch("SkyUIControllerGate", true, skyuiControllerGate) ||
             !readSwitch("ChainForeignHandlers", true, chainForeignHandlers))
             return Why::configValue;

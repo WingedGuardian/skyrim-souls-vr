@@ -11,6 +11,20 @@ void check(bool condition, const char* description) {
 }
 
 int main() {
+    check(gameplayStickAction(false, false, true, 1.0f) == StickAction::forward, "stock gameplay jump");
+    check(gameplayStickAction(false, false, false, -1.0f) == StickAction::forward, "stock gameplay crouch");
+    check(gameplayStickAction(true, false, true, 1.0f) == StickAction::suppress, "menu jump blocks");
+    check(gameplayStickAction(true, false, false, -1.0f) == StickAction::suppress, "menu crouch blocks");
+    check(gameplayStickAction(true, false, true, -1.0f) == StickAction::forward, "jump leaves opposite direction alone");
+    check(gameplayStickAction(true, false, false, 1.0f) == StickAction::forward, "crouch leaves opposite direction alone");
+    check(gameplayStickAction(true, false, true, 0.85f) == StickAction::forward, "native jump boundary");
+    check(gameplayStickAction(true, false, false, -0.85f) == StickAction::forward, "native crouch boundary");
+    check(gameplayStickAction(false, true, true, 0.6f) == StickAction::suppress, "held stick blocked after close");
+    check(gameplayStickAction(false, true, false, -0.25f) == StickAction::suppress, "held at neutral boundary");
+    check(gameplayStickAction(true, true, true, 0.22f) == StickAction::rearm, "release forwarded while open");
+    check(gameplayStickAction(false, true, false, 0.0f) == StickAction::rearm, "release forwarded after close");
+    check(gameplayStickAction(true, true, true, NAN) == StickAction::forward, "invalid axis forwarded");
+
     // Controller trace supplied these flags while on the native stack.
     for (const unsigned captured : {0xcc41u, 0x4a5c3u, 0x4a4cbu}) {
         const unsigned offStack = captured & ~onStackBit;

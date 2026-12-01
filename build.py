@@ -194,6 +194,9 @@ def main():
         ('menu-trace-stock', journal_only + 'MenuDiagnostics=1\nJournalInputTrace=1\n', True, 0),
         ('menu-trace-master-disabled', '[General]\nControllerMenus=0\nMenuDiagnostics=1\n', True, 0),
         ('menu-trace-invalid', journal_only + 'MenuDiagnostics=yes\n', False, 0),
+        ('stick-protection-on', '[General]\nControllerMenus=1\nSuppressJumpAndCrouchInMenus=1\n', True, 1),
+        ('stick-protection-without-menu', journal_only + 'SuppressJumpAndCrouchInMenus=1\n', True, 0),
+        ('stick-protection-invalid', journal_only + 'SuppressJumpAndCrouchInMenus=yes\n', False, 0),
     ]
     for label, text, loads, pools in LOADER_CASES + journal_cases:
         ini.write_text(text)
