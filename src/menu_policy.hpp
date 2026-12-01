@@ -93,8 +93,12 @@ constexpr Decision applyShow(std::uint32_t& flags, unsigned message, unsigned re
 
 #ifdef SOULS_JOURNAL_PROBE
 constexpr bool journalProbeDesktop(std::wstring_view name) noexcept {
+#ifdef SOULS_JOURNAL_HEADSET_PROBE
+    return name == L"Default";
+#else
     constexpr std::wstring_view prefix = L"CodexVR_";
     return name.size() > prefix.size() && name.starts_with(prefix);
+#endif
 }
 constexpr std::uint32_t journalStockFlags = 0x40f2b;
 constexpr std::uint32_t journalClearedFlags = pauseBit | 0x20;

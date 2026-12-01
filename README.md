@@ -95,7 +95,7 @@ reports the plugin as incompatible during load. Logs are in
 
 ## Journal browse probe
 
-The optional `--journal-probe` build goes to `build/journal-probe/`. Its opt-in `JournalProbe=1` setting applies only to the private background test desktop and an exact, stock Journal opening with no paused parent. Use it for open, observe, and close checks through the owned headless client. Save, load, quit, settings changes, and MCM interaction are outside this probe's test scope. The ordinary build has no Journal probe behavior.
+The optional `--journal-probe` build goes to `build/journal-probe/` and uses `JournalProbe=1` on the private background test desktop. The mutually exclusive `--journal-headset-probe` build goes to `build/journal-headset-probe/` and uses `JournalHeadsetProbe=1` on the normal Windows desktop (`Default`). Enable `ControllerMenus=1` and disable the other menu toggles to isolate Journal. Both builds require an exact stock Journal opening with no paused parent. Test by opening Journal, observing world motion, and closing it. Save, load, quit, settings changes, and MCM interaction are outside the probe's test scope. The ordinary build has no Journal probe behavior.
 
 ## Building
 

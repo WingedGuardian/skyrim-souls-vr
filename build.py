@@ -113,11 +113,19 @@ def main():
                     help='vcpkg "installed" dir, or a "packages" dir with <pkg>_x64-windows-static-md folders')
     ap.add_argument('--vs-version', help='vswhere version range, e.g. "[17.0,18.0)" for Visual Studio 2022')
     ap.add_argument('--toolset', help='MSVC toolset for vcvars, e.g. 14.44 (1.0 was built with 14.44.35207)')
-    ap.add_argument('--journal-probe', action='store_true',
-                    help='build a separate non-release Journal browse probe')
+    probes = ap.add_mutually_exclusive_group()
+    probes.add_argument('--journal-probe', action='store_true',
+                        help='build a private-desktop Journal browse probe')
+    probes.add_argument('--journal-headset-probe', action='store_true',
+                        help='build a separate Journal browse probe for normal headset play')
     args = ap.parse_args()
-    output = OUT / 'journal-probe' if args.journal_probe else OUT
-    probe_define = ['/DSOULS_JOURNAL_PROBE=1'] if args.journal_probe else []
+    output = OUT
+    probe_define = []
+    if args.journal_probe or args.journal_headset_probe:
+        output = OUT / ('journal-headset-probe' if args.journal_headset_probe else 'journal-probe')
+        probe_define.append('/DSOULS_JOURNAL_PROBE=1')
+    if args.journal_headset_probe:
+        probe_define.append('/DSOULS_JOURNAL_HEADSET_PROBE=1')
 
     env = msvc_environment(args.vs_version, args.toolset)
     print(f'MSVC {env["VCToolsVersion"]} from {env.get("VSINSTALLDIR", "?")}')
@@ -185,11 +193,13 @@ def main():
     ini = dll.with_suffix('.ini')
     loader = {}
     journal_only = '[General]\nControllerMenus=1\n' + ''.join(f'{key}=0\n' for key in MENU_KEYS)
-    probe_cases = [
-        ('journal-probe-on', journal_only + 'JournalProbe=1\n', True, int(args.journal_probe)),
-        ('journal-probe-off', journal_only + 'JournalProbe=0\n', True, 0),
-        ('journal-probe-invalid', journal_only + 'JournalProbe=yes\n', not args.journal_probe, 0),
-    ]
+    probe_cases = []
+    for key, enabled in (('JournalProbe', args.journal_probe), ('JournalHeadsetProbe', args.journal_headset_probe)):
+        probe_cases.extend([
+            (f'{key}-on', journal_only + f'{key}=1\n', True, int(enabled)),
+            (f'{key}-off', journal_only + f'{key}=0\n', True, 0),
+            (f'{key}-invalid', journal_only + f'{key}=yes\n', not enabled, 0),
+        ])
     for label, text, loads, pools in LOADER_CASES + probe_cases:
         ini.write_text(text)
         result = json.loads(run(f'loader-{label}', output / 'config_loader_host.exe',
@@ -201,7 +211,8 @@ def main():
 
     report = {'dll': dll.name, 'dll_sha256': sha256(dll), 'msvc': env['VCToolsVersion'],
               'windows_sdk': env.get('WindowsSDKVersion', '').strip('\\'), 'tests': tests, 'loader_cases': loader,
-              'commonlib_lib_sha256': sha256(args.commonlib_lib), 'journal_probe': args.journal_probe}
+              'commonlib_lib_sha256': sha256(args.commonlib_lib), 'journal_probe': args.journal_probe,
+              'journal_headset_probe': args.journal_headset_probe}
     (output / 'build-report.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
     print(json.dumps(report, indent=2))
 

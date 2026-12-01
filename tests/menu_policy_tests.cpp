@@ -128,9 +128,16 @@ int main() {
         check(count == 0 && flags == stock, "disabled new menu closes with stock flags");
     }
 #ifdef SOULS_JOURNAL_PROBE
+#ifdef SOULS_JOURNAL_HEADSET_PROBE
+    check(journalProbeDesktop(L"Default"), "the normal desktop permits the headset probe");
+    check(!journalProbeDesktop(L"CodexVR_7c9") && !journalProbeDesktop(L"Default2"),
+          "the headset probe refuses private and other named desktops");
+#else
     check(journalProbeDesktop(L"CodexVR_7c9"), "private desktop permits the probe");
-    check(!journalProbeDesktop(L"Default") && !journalProbeDesktop(L"CodexVR_") && !journalProbeDesktop(L""),
-          "ordinary or unknown desktop refuses probe activation");
+    check(!journalProbeDesktop(L"Default"), "the private probe refuses the normal desktop");
+#endif
+    check(!journalProbeDesktop(L"CodexVR_") && !journalProbeDesktop(L""),
+          "incomplete or unknown desktop refuses probe activation");
     for (const unsigned result : {0u, 2u}) {
         unsigned flags = journalStockFlags;
         check(applyJournalProbe(flags, 1, result, true, true, true, 0) == Decision::changed,

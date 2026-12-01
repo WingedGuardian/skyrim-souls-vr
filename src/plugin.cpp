@@ -106,7 +106,9 @@ Why config(){
             !readSwitch("SkyUIControllerGate", true, skyuiControllerGate) ||
             !readSwitch("ChainForeignHandlers", true, chainForeignHandlers))
             return Why::configValue;
-#ifdef SOULS_JOURNAL_PROBE
+#if defined(SOULS_JOURNAL_HEADSET_PROBE)
+        if (!readSwitch("JournalHeadsetProbe", false, menus.journalProbe)) return Why::configValue;
+#elif defined(SOULS_JOURNAL_PROBE)
         if (!readSwitch("JournalProbe", false, menus.journalProbe)) return Why::configValue;
 #endif
         const auto* distance = ini.GetValue("General", "AutoCloseDistance", "3.0");

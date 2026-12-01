@@ -831,11 +831,18 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
 #ifdef SOULS_JOURNAL_PROBE
     if (settings.journalProbe) {
         const bool verified = rangeMatches(image + journalFlags.rva, journalFlags.bytes.data(), journalFlags.bytes.size());
+#ifdef SOULS_JOURNAL_HEADSET_PROBE
+        constexpr auto wrongDesktop = "Journal Menu headset probe requires the Default desktop; stock pause retained\n";
+        constexpr auto enabled = "Journal Menu enabled for an isolated headset browse probe\n";
+#else
+        constexpr auto wrongDesktop = "Journal Menu probe requires the private background desktop; stock pause retained\n";
+        constexpr auto enabled = "Journal Menu enabled for an isolated browse probe\n";
+#endif
         if (!onJournalProbeDesktop())
-            record("Journal Menu probe requires the private background desktop; stock pause retained\n");
+            record(wrongDesktop);
         else
-            record(verified && publishIndividual<journal>(false) ? "Journal Menu enabled for an isolated browse probe\n"
-                                                                  : "Journal Menu probe refused; stock pause retained\n");
+            record(verified && publishIndividual<journal>(false) ? enabled
+                                                                 : "Journal Menu probe refused; stock pause retained\n");
     }
 #endif
     installDistance();
