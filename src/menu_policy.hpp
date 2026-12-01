@@ -1,26 +1,19 @@
 #pragma once
 #include <cmath>
 #include <cstdint>
-#ifdef SOULS_JOURNAL_PROBE
 #include <string_view>
-#endif
 
 namespace controllerMenus {
 struct MenuSettings {
     bool selector{}, inventory{}, magic{}, favorites{};
     bool container{}, barter{}, gift{}, pickpocket{};
     bool book{}, lockpicking{}, training{}, followerGear{};
-#ifdef SOULS_JOURNAL_PROBE
-    bool journalProbe{};
-#endif
+    bool journalBrowseExperiment{}, journalInputTrace{};
     float autoCloseDistance{3.0f};
 
     constexpr bool any() const noexcept {
-#ifdef SOULS_JOURNAL_PROBE
-        if (journalProbe) return true;
-#endif
         return selector || inventory || magic || favorites || container || barter || gift || pickpocket ||
-               book || lockpicking || training || followerGear;
+               book || lockpicking || training || followerGear || journalBrowseExperiment;
     }
 };
 
@@ -91,14 +84,9 @@ constexpr Decision applyShow(std::uint32_t& flags, unsigned message, unsigned re
     return Decision::changed;
 }
 
-#ifdef SOULS_JOURNAL_PROBE
 constexpr bool journalProbeDesktop(std::wstring_view name) noexcept {
-#ifdef SOULS_JOURNAL_HEADSET_PROBE
-    return name == L"Default";
-#else
     constexpr std::wstring_view prefix = L"CodexVR_";
-    return name.size() > prefix.size() && name.starts_with(prefix);
-#endif
+    return name == L"Default" || (name.size() > prefix.size() && name.starts_with(prefix));
 }
 constexpr std::uint32_t journalStockFlags = 0x40f2b;
 constexpr std::uint32_t journalClearedFlags = pauseBit | 0x20;
@@ -112,6 +100,5 @@ constexpr Decision applyJournalProbe(std::uint32_t& flags, unsigned message, uns
     if (decision == Decision::changed) flags = candidate;
     return decision;
 }
-#endif
 }
 

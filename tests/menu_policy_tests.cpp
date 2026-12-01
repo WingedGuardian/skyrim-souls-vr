@@ -127,17 +127,15 @@ int main() {
         remove(flags, false);
         check(count == 0 && flags == stock, "disabled new menu closes with stock flags");
     }
-#ifdef SOULS_JOURNAL_PROBE
-#ifdef SOULS_JOURNAL_HEADSET_PROBE
-    check(journalProbeDesktop(L"Default"), "the normal desktop permits the headset probe");
-    check(!journalProbeDesktop(L"CodexVR_7c9") && !journalProbeDesktop(L"Default2"),
-          "the headset probe refuses private and other named desktops");
-#else
-    check(journalProbeDesktop(L"CodexVR_7c9"), "private desktop permits the probe");
-    check(!journalProbeDesktop(L"Default"), "the private probe refuses the normal desktop");
-#endif
-    check(!journalProbeDesktop(L"CodexVR_") && !journalProbeDesktop(L""),
+    check(journalProbeDesktop(L"Default") && journalProbeDesktop(L"CodexVR_7c9"),
+          "both test desktops permit the browse experiment");
+    check(!journalProbeDesktop(L"Default2") && !journalProbeDesktop(L"CodexVR_") && !journalProbeDesktop(L""),
           "incomplete or unknown desktop refuses probe activation");
+    MenuSettings journalDiagnostics{};
+    journalDiagnostics.journalInputTrace = true;
+    check(!journalDiagnostics.any(), "input trace alone does not request a menu change");
+    journalDiagnostics.journalBrowseExperiment = true;
+    check(journalDiagnostics.any(), "an explicit browse experiment requests a menu change");
     for (const unsigned result : {0u, 2u}) {
         unsigned flags = journalStockFlags;
         check(applyJournalProbe(flags, 1, result, true, true, true, 0) == Decision::changed,
@@ -160,7 +158,6 @@ int main() {
               && journalFlags == journalStockFlags, "Journal Hide is forwarded unchanged");
     check(applyJournalProbe(journalFlags, 1, 1, true, true, true, 0) == Decision::ignoredShow
               && journalFlags == journalStockFlags, "Journal ignored Show is forwarded unchanged");
-#endif
     DistanceClose distance;
     distance.begin();
     check(!distance.observe(220, 210) && !distance.armed, "remote initial open does not arm");

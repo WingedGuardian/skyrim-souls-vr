@@ -36,7 +36,7 @@ void message(SKSE::MessagingInterface::Message* msg) noexcept {
     if(!msg || !msg->sender || std::strcmp(msg->sender,"SKSE")){++ignored;return;}
     if (menus.any() && skyuiControllerGate && msg->type == SKSE::MessagingInterface::kPostLoad)
         gateWarning = skyuiGate::install(startupThreadId);
-    if (menus.any() && msg->type == SKSE::MessagingInterface::kDataLoaded) {
+    if ((menus.any() || menus.journalInputTrace) && msg->type == SKSE::MessagingInterface::kDataLoaded) {
         controllerMenus::install(menus, chainForeignHandlers);
         // SkyUI VR is loaded but the gate could not install, and the menus are unpaused: tell the player.
         if (gateWarning && controllerMenus::isActive()) skyuiGate::warnPlayer();
@@ -103,14 +103,11 @@ Why config(){
             !readSwitch("LockpickingMenu", false, menus.lockpicking) ||
             !readSwitch("TrainingMenu", false, menus.training) ||
             !readSwitch("FollowerGear", false, menus.followerGear) ||
+            !readSwitch("JournalBrowseExperiment", false, menus.journalBrowseExperiment) ||
+            !readSwitch("JournalInputTrace", false, menus.journalInputTrace) ||
             !readSwitch("SkyUIControllerGate", true, skyuiControllerGate) ||
             !readSwitch("ChainForeignHandlers", true, chainForeignHandlers))
             return Why::configValue;
-#if defined(SOULS_JOURNAL_HEADSET_PROBE)
-        if (!readSwitch("JournalHeadsetProbe", false, menus.journalProbe)) return Why::configValue;
-#elif defined(SOULS_JOURNAL_PROBE)
-        if (!readSwitch("JournalProbe", false, menus.journalProbe)) return Why::configValue;
-#endif
         const auto* distance = ini.GetValue("General", "AutoCloseDistance", "3.0");
         const auto* end = distance + std::strlen(distance);
         const auto parsed = std::from_chars(distance, end, menus.autoCloseDistance, std::chars_format::general);

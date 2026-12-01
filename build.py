@@ -113,19 +113,8 @@ def main():
                     help='vcpkg "installed" dir, or a "packages" dir with <pkg>_x64-windows-static-md folders')
     ap.add_argument('--vs-version', help='vswhere version range, e.g. "[17.0,18.0)" for Visual Studio 2022')
     ap.add_argument('--toolset', help='MSVC toolset for vcvars, e.g. 14.44 (1.0 was built with 14.44.35207)')
-    probes = ap.add_mutually_exclusive_group()
-    probes.add_argument('--journal-probe', action='store_true',
-                        help='build a private-desktop Journal browse probe')
-    probes.add_argument('--journal-headset-probe', action='store_true',
-                        help='build a separate Journal browse probe for normal headset play')
     args = ap.parse_args()
     output = OUT
-    probe_define = []
-    if args.journal_probe or args.journal_headset_probe:
-        output = OUT / ('journal-headset-probe' if args.journal_headset_probe else 'journal-probe')
-        probe_define.append('/DSOULS_JOURNAL_PROBE=1')
-    if args.journal_headset_probe:
-        probe_define.append('/DSOULS_JOURNAL_HEADSET_PROBE=1')
 
     env = msvc_environment(args.vs_version, args.toolset)
     print(f'MSVC {env["VCToolsVersion"]} from {env.get("VSINSTALLDIR", "?")}')
@@ -140,7 +129,7 @@ def main():
            '/Zc:preprocessor', '/Zc:__cplusplus', '/DENABLE_SKYRIM_VR=1', '/DNOMINMAX', '/DWINVER=0x0602',
            '/D_WIN32_WINNT=0x0602', '/DSPDLOG_COMPILED_LIB', '/DSPDLOG_FMT_EXTERNAL', f'/I{SRC}',
            f'/external:I{args.commonlib / "include"}', f'/external:I{args.commonlib / "extern/openvr/headers"}',
-           *[f'/external:I{d}' for d in includes], '/external:W0', *probe_define]
+           *[f'/external:I{d}' for d in includes], '/external:W0']
     # Header paths end up in log/assert strings; map them to fixed names so the DLL does not
     # depend on (or reveal) where CommonLibSSE-NG and vcpkg are on the building machine.
     # (/d1trimfile strips the prefix from __FILE__ and std::source_location; /pathmap does not.)
@@ -182,7 +171,7 @@ def main():
     tests['inventory_policy'] = run('run-inventory_policy_tests', output / 'inventory_policy_tests.exe').strip()
     tests['slots'] = run('run-slot_tests', output / 'slot_tests.exe').strip()
     tests['gate_membership'] = run('run-gate_membership_tests', output / 'gate_membership_tests.exe').strip()
-    run('compile-menu_policy_tests', 'cl.exe', '/nologo', '/std:c++20', '/W4', '/WX', '/EHsc', *probe_define, f'/I{SRC}',
+    run('compile-menu_policy_tests', 'cl.exe', '/nologo', '/std:c++20', '/W4', '/WX', '/EHsc', f'/I{SRC}',
         f'/Fe{output / "menu_policy_tests.exe"}', f'/Fo{output / "menu_policy_tests.obj"}', TESTS / 'menu_policy_tests.cpp')
     tests['menu_policy'] = run('run-menu_policy_tests', output / 'menu_policy_tests.exe').strip()
     run('compile-skyui_gate_tests', 'cl.exe', '/nologo', '/std:c++20', '/W4', '/WX', '/EHsc', f'/I{SRC}',
@@ -193,14 +182,17 @@ def main():
     ini = dll.with_suffix('.ini')
     loader = {}
     journal_only = '[General]\nControllerMenus=1\n' + ''.join(f'{key}=0\n' for key in MENU_KEYS)
-    probe_cases = []
-    for key, enabled in (('JournalProbe', args.journal_probe), ('JournalHeadsetProbe', args.journal_headset_probe)):
-        probe_cases.extend([
-            (f'{key}-on', journal_only + f'{key}=1\n', True, int(enabled)),
-            (f'{key}-off', journal_only + f'{key}=0\n', True, 0),
-            (f'{key}-invalid', journal_only + f'{key}=yes\n', not enabled, 0),
-        ])
-    for label, text, loads, pools in LOADER_CASES + probe_cases:
+    journal_cases = [
+        ('journal-default-stock', journal_only, True, 0),
+        ('journal-old-probe-keys-ignored', journal_only + 'JournalProbe=1\nJournalHeadsetProbe=1\n', True, 0),
+        ('journal-trace-only', journal_only + 'JournalInputTrace=1\n', True, 0),
+        ('journal-browse-only', journal_only + 'JournalBrowseExperiment=1\n', True, 1),
+        ('journal-browse-with-trace', journal_only + 'JournalBrowseExperiment=1\nJournalInputTrace=1\n', True, 1),
+        ('journal-master-disabled', '[General]\nControllerMenus=0\nJournalBrowseExperiment=1\nJournalInputTrace=1\n', True, 0),
+        ('journal-invalid-trace', journal_only + 'JournalInputTrace=yes\n', False, 0),
+        ('journal-invalid-browse', journal_only + 'JournalBrowseExperiment=yes\n', False, 0),
+    ]
+    for label, text, loads, pools in LOADER_CASES + journal_cases:
         ini.write_text(text)
         result = json.loads(run(f'loader-{label}', output / 'config_loader_host.exe',
                                 'valid-config' if loads else 'bad-config', dll))
@@ -211,8 +203,7 @@ def main():
 
     report = {'dll': dll.name, 'dll_sha256': sha256(dll), 'msvc': env['VCToolsVersion'],
               'windows_sdk': env.get('WindowsSDKVersion', '').strip('\\'), 'tests': tests, 'loader_cases': loader,
-              'commonlib_lib_sha256': sha256(args.commonlib_lib), 'journal_probe': args.journal_probe,
-              'journal_headset_probe': args.journal_headset_probe}
+              'commonlib_lib_sha256': sha256(args.commonlib_lib)}
     (output / 'build-report.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
     print(json.dumps(report, indent=2))
 

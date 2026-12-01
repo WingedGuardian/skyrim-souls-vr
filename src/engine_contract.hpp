@@ -40,10 +40,8 @@ constexpr unsigned char lockpickingFlagsEntry[]={199,70,28,129,1,0,0};
 constexpr Range lockpickingFlags{0x8c3a16,lockpickingFlagsEntry};
 constexpr unsigned char trainingFlagsEntry[]={199,71,28,9,4,0,0};
 constexpr Range trainingFlags{0x8fb376,trainingFlagsEntry};
-#ifdef SOULS_JOURNAL_PROBE
 constexpr unsigned char journalFlagsEntry[]={199,67,28,43,15,4,0};
 constexpr Range journalFlags{0x92d23b,journalFlagsEntry};
-#endif
 constexpr std::uintptr_t selectorVtable=0x1743f90, selectorProcess=0x8fd790;
 constexpr unsigned char selectorEntry[]={72,139,196,85,65,86,65,87,72,141,104,161,72,129,236,144,0,0,0,72,199,69,247,254};
 constexpr std::uintptr_t inventoryVtable=0x1738890, inventoryProcess=0x8ba6b0;
@@ -64,10 +62,14 @@ constexpr std::uintptr_t lockpickingVtable=0x1739f70, lockpickingProcess=0x8c3e1
 constexpr unsigned char lockpickingEntry[]={64,86,87,65,86,72,131,236,64,72,199,68,36,32,254,255,255,255,72,137,92,36,96,72};
 constexpr std::uintptr_t trainingVtable=0x17437c8, trainingProcess=0x8fb660;
 constexpr unsigned char trainingEntry[]={65,86,72,131,236,48,72,199,68,36,32,254,255,255,255,72,137,92,36,64,72,137,116,36};
-#ifdef SOULS_JOURNAL_PROBE
 constexpr std::uintptr_t journalVtable=0x174e278, journalProcess=0x92d350;
 constexpr unsigned char journalEntry[]={72,139,196,85,87,65,84,65,86,65,87,72,141,104,161,72,129,236,208,0,0,0,72,199};
-#endif
+constexpr std::uintptr_t journalCanProcessSlot=0x174e2e0;
+constexpr unsigned char journalCanProcessEntry[]={64,83,87,72,131,236,40,187,1,0,0,0,72,139,250,139,203,232,170,230,196,255,132,192};
+constexpr Range journalCanProcessCode{0x92e2f0,journalCanProcessEntry};
+constexpr std::uintptr_t journalProcessButtonSlot=0x174e318;
+constexpr unsigned char journalProcessButtonEntry[]={72,139,196,85,87,65,84,65,86,65,87,72,141,104,200,72,129,236,16,1,0,0,72,199};
+constexpr Range journalProcessButtonCode{0x92e670,journalProcessButtonEntry};
 constexpr unsigned char codef1aeae[]={72,139,1,73,139,213,255,80,32,131,248,1,15,132,125,2,0,0};
 constexpr unsigned char codef1af87[]={72,139,68,36,48,246,64,28,1,118,7,65,255,134,96,1,0,0};
 constexpr unsigned char codef1aaa3[]={246,71,28,1,118,7,65,255,142,96,1,0,0};

@@ -1,11 +1,13 @@
 #include <SKSE/Impl/PCH.h>
 #include <SKSE/SKSE.h>
+#include <RE/B/ButtonEvent.h>
 #include <RE/I/IMenu.h>
 #include <RE/I/IUIMessageData.h>
 #include <RE/P/PlayerCharacter.h>
 #include <RE/U/UIMessageQueue.h>
 #include <RE/U/UIMessage.h>
 #include <RE/U/UI.h>
+#include <RE/M/MenuEventHandler.h>
 #include <RE/M/MenuOpenCloseEvent.h>
 #include <Windows.h>
 #include <intrin.h>
@@ -48,7 +50,6 @@ Target gift{"GiftMenu", giftVtable, giftProcess, giftEntry};
 Target book{"Book Menu", bookVtable, bookProcess, bookEntry};
 Target lockpicking{"Lockpicking Menu", lockpickingVtable, lockpickingProcess, lockpickingEntry};
 Target training{"Training Menu", trainingVtable, trainingProcess, trainingEntry};
-#ifdef SOULS_JOURNAL_PROBE
 Target journal{"Journal Menu", journalVtable, journalProcess, journalEntry};
 
 bool onJournalProbeDesktop() noexcept {
@@ -57,13 +58,8 @@ bool onJournalProbeDesktop() noexcept {
     return desktop && GetUserObjectInformationW(desktop, UOI_NAME, name.data(), sizeof(name), nullptr) &&
            journalProbeDesktop(name.data());
 }
-#endif
 constexpr auto targets = std::array{&selector, &inventory, &magic, &favorites, &container, &barter, &gift,
-                                    &book, &lockpicking, &training
-#ifdef SOULS_JOURNAL_PROBE
-                                    , &journal
-#endif
-};
+                                    &book, &lockpicking, &training, &journal};
 bool paired{};
 bool followerContract{};
 MenuSettings configuredMenus{};
@@ -119,9 +115,7 @@ CloseAction restoreCached(Target& target, const RE::UI& ui, const RE::MenuOpenCl
                                            ours && menu->menuFlags.all(RE::IMenu::Flag::kOnStack));
         if (decision == CloseAction::restoreCached) {
             menu->menuFlags.set(RE::IMenu::Flag::kPausesGame);
-#ifdef SOULS_JOURNAL_PROBE
             if (&target == &journal) menu->menuFlags.set(RE::IMenu::Flag::kFreezeFrameBackground);
-#endif
         }
         return decision;
     }
@@ -284,15 +278,10 @@ __declspec(noinline) RE::UI_MESSAGE_RESULTS bridge(RE::IMenu* menu, RE::UIMessag
             }
         }
         auto after = before;
-#ifdef SOULS_JOURNAL_PROBE
         const auto action = &target == &journal
             ? applyJournalProbe(after, message.type.underlying(), static_cast<unsigned>(result),
-                                 ready, nameMatches, true, ui->numPausesGame)
+                                ready, nameMatches, true, ui->numPausesGame)
             : applyShow(after, message.type.underlying(), static_cast<unsigned>(result), ready, nameMatches, true);
-#else
-        const auto action = applyShow(after, message.type.underlying(), static_cast<unsigned>(result),
-                                      ready, nameMatches, true);
-#endif
         if (action == Decision::changed) {
             target.openedIdentity = reinterpret_cast<std::uintptr_t>(menu);
             if constexpr (&target == &container || &target == &barter || &target == &gift) {
@@ -303,9 +292,7 @@ __declspec(noinline) RE::UI_MESSAGE_RESULTS bridge(RE::IMenu* menu, RE::UIMessag
                 }
             }
             menu->menuFlags.reset(RE::IMenu::Flag::kPausesGame);
-#ifdef SOULS_JOURNAL_PROBE
             if constexpr (&target == &journal) menu->menuFlags.reset(RE::IMenu::Flag::kFreezeFrameBackground);
-#endif
         }
         if (target.samples.fetch_add(1, std::memory_order_relaxed) < 12) {
             char line[256]{};
@@ -342,11 +329,11 @@ bool ownsTarget() noexcept {
     return target.installed && std::atomic_ref<Process>(slot(target)).load() == &bridge<target>;
 }
 
-bool exchangeSlot(Target& target, Process expected, Process next) noexcept {
-    auto& address = slot(target);
+template<class Function>
+bool exchangePointer(Function& address, Function expected, Function next) noexcept {
     DWORD prior{};
     if (!VirtualProtect(&address, sizeof(address), PAGE_READWRITE, &prior)) return false;
-    const bool exchanged = std::atomic_ref<Process>(address).compare_exchange_strong(expected, next);
+    const bool exchanged = std::atomic_ref<Function>(address).compare_exchange_strong(expected, next);
     DWORD ignored{};
     if (!VirtualProtect(&address, sizeof(address), prior, &ignored)) {
         // Restore the original protection even when the slot write raced another plugin.
@@ -356,6 +343,10 @@ bool exchangeSlot(Target& target, Process expected, Process next) noexcept {
         }
     }
     return exchanged;
+}
+
+bool exchangeSlot(Target& target, Process expected, Process next) noexcept {
+    return exchangePointer(slot(target), expected, next);
 }
 
 bool publishPair() noexcept {
@@ -419,6 +410,66 @@ Process chooseOriginal(Target& target, Process stock, bool chainForeign) noexcep
 }
 
 bool rangeMatches(std::uintptr_t address, const unsigned char* bytes, std::size_t size) noexcept;
+
+template<class Event>
+using JournalInput = bool (*)(RE::MenuEventHandler*, Event*);
+template<class Event>
+std::atomic<JournalInput<Event>> originalJournalInput{};
+template<class Event>
+std::atomic<unsigned> journalButtonSamples{};
+std::atomic<bool> traceJournalInput{};
+
+template<class Event>
+bool observeJournalInput(RE::MenuEventHandler* handler, Event* event) {
+    const auto result = originalJournalInput<Event>.load(std::memory_order_acquire)(handler, event);
+    if (!traceJournalInput.load(std::memory_order_acquire) || !event ||
+        event->GetEventType() != RE::INPUT_EVENT_TYPE::kButton ||
+        journalButtonSamples<Event>.fetch_add(1, std::memory_order_relaxed) >= 64)
+        return result;
+
+    const auto outgoing = GetLastError();
+    const auto* button = static_cast<const RE::ButtonEvent*>(event);
+    char line[192]{};
+    std::snprintf(line, sizeof(line),
+                  "Journal input %s tid=%lu device=%u id=%u down=%u up=%u action=\"%.48s\" result=%u\n",
+                  std::is_same_v<Event, RE::InputEvent> ? "CanProcess" : "ProcessButton", GetCurrentThreadId(),
+                  static_cast<unsigned>(button->GetDevice()), button->GetIDCode(), unsigned(button->IsDown()),
+                  unsigned(button->IsUp()), button->QUserEvent().c_str(), unsigned(result));
+    record(line);
+    SetLastError(outgoing);
+    return result;
+}
+
+bool installJournalInputTrace() noexcept {
+    if (!rangeMatches(image + journalCanProcessCode.rva, journalCanProcessCode.bytes.data(),
+                      journalCanProcessCode.bytes.size()) ||
+        !rangeMatches(image + journalProcessButtonCode.rva, journalProcessButtonCode.bytes.data(),
+                      journalProcessButtonCode.bytes.size()))
+        return false;
+
+    using Admit = JournalInput<RE::InputEvent>;
+    using Button = JournalInput<RE::ButtonEvent>;
+    auto& admitSlot = *reinterpret_cast<Admit*>(image + journalCanProcessSlot);
+    auto& buttonSlot = *reinterpret_cast<Button*>(image + journalProcessButtonSlot);
+    const auto admit = reinterpret_cast<Admit>(image + journalCanProcessCode.rva);
+    const auto button = reinterpret_cast<Button>(image + journalProcessButtonCode.rva);
+    if (std::atomic_ref<Admit>(admitSlot).load() != admit || std::atomic_ref<Button>(buttonSlot).load() != button)
+        return false;
+
+    originalJournalInput<RE::InputEvent>.store(admit, std::memory_order_release);
+    originalJournalInput<RE::ButtonEvent>.store(button, std::memory_order_release);
+    if (!exchangePointer(admitSlot, admit, &observeJournalInput<RE::InputEvent>) ||
+        !exchangePointer(buttonSlot, button, &observeJournalInput<RE::ButtonEvent>)) {
+        // A raced or unrecoverable slot remains a forwarding-only wrapper.
+        if (std::atomic_ref<Button>(buttonSlot).load() == &observeJournalInput<RE::ButtonEvent>)
+            exchangePointer(buttonSlot, &observeJournalInput<RE::ButtonEvent>, button);
+        if (std::atomic_ref<Admit>(admitSlot).load() == &observeJournalInput<RE::InputEvent>)
+            exchangePointer(admitSlot, &observeJournalInput<RE::InputEvent>, admit);
+        return false;
+    }
+    traceJournalInput.store(true, std::memory_order_release);
+    return true;
+}
 
 bool bindOriginal(Target& target, bool chainForeign) noexcept {
     const auto address = image + target.process;
@@ -718,8 +769,7 @@ bool rangeMatches(std::uintptr_t address, const unsigned char* bytes, std::size_
 }
 
 void install(MenuSettings settings, bool chainForeign) noexcept {
-    if (!settings.any()) return;
-    if (attempted.test_and_set()) return;
+    if ((!settings.any() && !settings.journalInputTrace) || attempted.test_and_set()) return;
     try {
         if (auto dir = SKSE::log::log_directory()) {
             logHandle = CreateFileW((*dir / L"SkyrimSoulsVR-controller-menus.log").c_str(), GENERIC_WRITE,
@@ -763,6 +813,12 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
 #endif
     registeredUi = *reinterpret_cast<RE::UI* const*>(image + 0x1F83200);
     if (!registeredUi) { record("UI unavailable at DataLoaded\n"); return; }
+    if (settings.journalInputTrace) {
+        record(onJournalProbeDesktop() && installJournalInputTrace()
+                   ? "Journal input trace enabled for native admission and button dispatch\n"
+                   : "Journal input trace refused; stock input retained\n");
+    }
+    if (!settings.any()) return;
     try {
         if (!prepareCloseCall() ||
             !exchangeCloseCall(reinterpret_cast<void*>(image + stockCloseCall),
@@ -828,23 +884,12 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
     publishVerified.operator()<book>(settings.book, bookFlags);
     publishVerified.operator()<lockpicking>(settings.lockpicking, lockpickingFlags);
     publishVerified.operator()<training>(settings.training, trainingFlags);
-#ifdef SOULS_JOURNAL_PROBE
-    if (settings.journalProbe) {
+    if (settings.journalBrowseExperiment) {
         const bool verified = rangeMatches(image + journalFlags.rva, journalFlags.bytes.data(), journalFlags.bytes.size());
-#ifdef SOULS_JOURNAL_HEADSET_PROBE
-        constexpr auto wrongDesktop = "Journal Menu headset probe requires the Default desktop; stock pause retained\n";
-        constexpr auto enabled = "Journal Menu enabled for an isolated headset browse probe\n";
-#else
-        constexpr auto wrongDesktop = "Journal Menu probe requires the private background desktop; stock pause retained\n";
-        constexpr auto enabled = "Journal Menu enabled for an isolated browse probe\n";
-#endif
-        if (!onJournalProbeDesktop())
-            record(wrongDesktop);
-        else
-            record(verified && publishIndividual<journal>(false) ? enabled
-                                                                 : "Journal Menu probe refused; stock pause retained\n");
+        const bool enabled = onJournalProbeDesktop() && verified && publishIndividual<journal>(false);
+        record(enabled ? "Journal Menu enabled for a browse experiment\n"
+                       : "Journal Menu browse experiment refused; stock pause retained\n");
     }
-#endif
     installDistance();
     const bool installed = std::any_of(targets.begin(), targets.end(), [](auto* target) { return target->installed; });
     active.store(ownsCloseCall() && (paired || installed), std::memory_order_release);

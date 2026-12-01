@@ -31,6 +31,8 @@ CONSTRUCTOR_FLAGS = {
     "training": (0x8FB376, 0x409),
     "journal": (0x92D23B, 0x40F2B),
 }
+JOURNAL_INPUT_VTABLE = 0x174E2D8
+JOURNAL_INPUT_SLOTS = {"journalCanProcess": (1, 0x92E2F0), "journalProcessButton": (8, 0x92E670)}
 STOCK_ENGINE = '28fbe6abe4c221c6c9131737fbe8b86ea81638e69f62d9fdb9cbaa653186a0ab'
 
 
@@ -107,22 +109,24 @@ def contract(engine):
         data = pe.get_data(rva, 7)
         if data[0] != 0xC7 or data[2] != 0x1C or int.from_bytes(data[3:], 'little') != flags:
             raise SystemExit(f"Unexpected {name} constructor flags")
-        if name == "journal":
-            text.append("#ifdef SOULS_JOURNAL_PROBE")
         text.append(f"constexpr unsigned char {name}FlagsEntry[]={{" + ",".join(map(str, data)) + "};")
         text.append(f"constexpr Range {name}Flags{{0x{rva:x},{name}FlagsEntry}};")
-        if name == "journal":
-            text.append("#endif")
     for name, (table, handler) in TARGETS.items():
         entry = pe.get_data(handler, 24)
         if len(entry) != 24:
             raise SystemExit(f"Short {name} handler range")
-        if name == "journal":
-            text.append("#ifdef SOULS_JOURNAL_PROBE")
         text.append(f"constexpr std::uintptr_t {name}Vtable=0x{table:x}, {name}Process=0x{handler:x};")
         text.append(f"constexpr unsigned char {name}Entry[]={{" + ",".join(map(str, entry)) + "};")
-        if name == "journal":
-            text.append("#endif")
+    for name, (index, rva) in JOURNAL_INPUT_SLOTS.items():
+        slot = JOURNAL_INPUT_VTABLE + 8 * index
+        if pe.get_qword_at_rva(slot) != pe.OPTIONAL_HEADER.ImageBase + rva:
+            raise SystemExit(f"Unexpected {name} slot")
+        entry = pe.get_data(rva, 24)
+        if len(entry) != 24:
+            raise SystemExit(f"Short {name} handler range")
+        text.append(f"constexpr std::uintptr_t {name}Slot=0x{slot:x};")
+        text.append(f"constexpr unsigned char {name}Entry[]={{" + ",".join(map(str, entry)) + "};")
+        text.append(f"constexpr Range {name}Code{{0x{rva:x},{name}Entry}};")
     for rva, length in ranges:
         data = pe.get_data(rva, length)
         if len(data) != length:
