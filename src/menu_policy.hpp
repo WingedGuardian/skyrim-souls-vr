@@ -8,7 +8,7 @@ struct MenuSettings {
     bool selector{}, inventory{}, magic{}, favorites{};
     bool container{}, barter{}, gift{}, pickpocket{};
     bool book{}, lockpicking{}, training{}, followerGear{};
-    bool journalBrowseExperiment{}, journalInputTrace{};
+    bool journalBrowseExperiment{}, journalInputTrace{}, menuDiagnostics{};
     float autoCloseDistance{3.0f};
 
     constexpr bool any() const noexcept {

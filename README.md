@@ -102,7 +102,9 @@ The same DLL supports the ordinary menu options and the Journal diagnostics. Bot
 
 Leave `JournalBrowseExperiment=0` for a stock-input trace. Set it to `1` in a separate run of the same DLL to enable the guarded unpausing experiment. Both modes accept the normal Windows desktop (`Default`) and toolkit private test desktops. To isolate Journal, set the other menu switches to zero. The experiment requires an exact stock opening with no paused parent.
 
-The headset browse experiment confirmed visible world motion. Face-button behavior, settings, MCM, and save/load/quit are unqualified, and Journal stays paused by default. Jump and crouch behavior while menus are open is under investigation.
+The headset browse experiment confirmed visible world motion. Face-button behavior, settings, MCM, and save/load/quit are unqualified, and Journal stays paused by default.
+
+`MenuDiagnostics=1` enables bounded observation of Book and Lockpicking native Show and Update, signed Lockpicking stick input, and the native jump and crouch stick callbacks while Journal or Inventory is open. It also requires `ControllerMenus=1` and defaults off. A Book sample records the native startup state and whether a page texture exists. A Lockpicking sample records the current and expected initialization thread, initialization state, and native pick and lock angles. The traces can run with stock or experimental menu flags and forward the original input and message calls. A jump or crouch latch transition shows native handler state and should be compared with visible gameplay. Use the same DLL and controller settings in both comparisons.
 
 ## Building
 

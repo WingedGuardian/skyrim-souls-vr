@@ -191,6 +191,9 @@ def main():
         ('journal-master-disabled', '[General]\nControllerMenus=0\nJournalBrowseExperiment=1\nJournalInputTrace=1\n', True, 0),
         ('journal-invalid-trace', journal_only + 'JournalInputTrace=yes\n', False, 0),
         ('journal-invalid-browse', journal_only + 'JournalBrowseExperiment=yes\n', False, 0),
+        ('menu-trace-stock', journal_only + 'MenuDiagnostics=1\nJournalInputTrace=1\n', True, 0),
+        ('menu-trace-master-disabled', '[General]\nControllerMenus=0\nMenuDiagnostics=1\n', True, 0),
+        ('menu-trace-invalid', journal_only + 'MenuDiagnostics=yes\n', False, 0),
     ]
     for label, text, loads, pools in LOADER_CASES + journal_cases:
         ini.write_text(text)

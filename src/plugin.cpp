@@ -36,7 +36,7 @@ void message(SKSE::MessagingInterface::Message* msg) noexcept {
     if(!msg || !msg->sender || std::strcmp(msg->sender,"SKSE")){++ignored;return;}
     if (menus.any() && skyuiControllerGate && msg->type == SKSE::MessagingInterface::kPostLoad)
         gateWarning = skyuiGate::install(startupThreadId);
-    if ((menus.any() || menus.journalInputTrace) && msg->type == SKSE::MessagingInterface::kDataLoaded) {
+    if ((menus.any() || menus.journalInputTrace || menus.menuDiagnostics) && msg->type == SKSE::MessagingInterface::kDataLoaded) {
         controllerMenus::install(menus, chainForeignHandlers);
         // SkyUI VR is loaded but the gate could not install, and the menus are unpaused: tell the player.
         if (gateWarning && controllerMenus::isActive()) skyuiGate::warnPlayer();
@@ -105,6 +105,7 @@ Why config(){
             !readSwitch("FollowerGear", false, menus.followerGear) ||
             !readSwitch("JournalBrowseExperiment", false, menus.journalBrowseExperiment) ||
             !readSwitch("JournalInputTrace", false, menus.journalInputTrace) ||
+            !readSwitch("MenuDiagnostics", false, menus.menuDiagnostics) ||
             !readSwitch("SkyUIControllerGate", true, skyuiControllerGate) ||
             !readSwitch("ChainForeignHandlers", true, chainForeignHandlers))
             return Why::configValue;

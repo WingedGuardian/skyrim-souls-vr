@@ -31,8 +31,18 @@ CONSTRUCTOR_FLAGS = {
     "training": (0x8FB376, 0x409),
     "journal": (0x92D23B, 0x40F2B),
 }
-JOURNAL_INPUT_VTABLE = 0x174E2D8
-JOURNAL_INPUT_SLOTS = {"journalCanProcess": (1, 0x92E2F0), "journalProcessButton": (8, 0x92E670)}
+INPUT_SLOTS = {
+    "journalCanProcess": (0x174E2D8, 1, 0x92E2F0, 24),
+    "journalProcessButton": (0x174E2D8, 8, 0x92E670, 24),
+    "lockpickingThumbstick": (0x1739FD0, 6, 0x8C4270, 0xAA),
+    "jumpThumbstick": (0x16F2408, 4, 0x7310B0, 0x148),
+    "sneakThumbstick": (0x16F2448, 4, 0x731AB0, 0x137),
+}
+MENU_TRACE_RANGES = {
+    "bookTraceRanges": [(0x881A25, 30), (0x57C9B0, 31)],
+    "lockpickingTraceRanges": [(0x8C3ED8, 35)],
+    "traceDispatchRanges": [(0xF1B1B1, 40)],
+}
 STOCK_ENGINE = '28fbe6abe4c221c6c9131737fbe8b86ea81638e69f62d9fdb9cbaa653186a0ab'
 
 
@@ -117,16 +127,24 @@ def contract(engine):
             raise SystemExit(f"Short {name} handler range")
         text.append(f"constexpr std::uintptr_t {name}Vtable=0x{table:x}, {name}Process=0x{handler:x};")
         text.append(f"constexpr unsigned char {name}Entry[]={{" + ",".join(map(str, entry)) + "};")
-    for name, (index, rva) in JOURNAL_INPUT_SLOTS.items():
-        slot = JOURNAL_INPUT_VTABLE + 8 * index
+    for name, (table, index, rva, length) in INPUT_SLOTS.items():
+        slot = table + 8 * index
         if pe.get_qword_at_rva(slot) != pe.OPTIONAL_HEADER.ImageBase + rva:
             raise SystemExit(f"Unexpected {name} slot")
-        entry = pe.get_data(rva, 24)
-        if len(entry) != 24:
+        entry = pe.get_data(rva, length)
+        if len(entry) != length:
             raise SystemExit(f"Short {name} handler range")
         text.append(f"constexpr std::uintptr_t {name}Slot=0x{slot:x};")
         text.append(f"constexpr unsigned char {name}Entry[]={{" + ",".join(map(str, entry)) + "};")
         text.append(f"constexpr Range {name}Code{{0x{rva:x},{name}Entry}};")
+    for name, trace_ranges in MENU_TRACE_RANGES.items():
+        for rva, length in trace_ranges:
+            data = pe.get_data(rva, length)
+            if len(data) != length:
+                raise SystemExit(f"Short diagnostic range {rva:x}")
+            text.append(f"constexpr unsigned char traceCode{rva:x}[]={{" + ",".join(map(str, data)) + "};")
+        text.append(f"constexpr Range {name}[]={{" +
+                    ",".join(f"{{0x{rva:x},traceCode{rva:x}}}" for rva, _ in trace_ranges) + "};")
     for rva, length in ranges:
         data = pe.get_data(rva, length)
         if len(data) != length:

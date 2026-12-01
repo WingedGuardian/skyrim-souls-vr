@@ -4,6 +4,8 @@
 #include <RE/I/IMenu.h>
 #include <RE/I/IUIMessageData.h>
 #include <RE/P/PlayerCharacter.h>
+#include <RE/P/PlayerInputHandler.h>
+#include <RE/T/ThumbstickEvent.h>
 #include <RE/U/UIMessageQueue.h>
 #include <RE/U/UIMessage.h>
 #include <RE/U/UI.h>
@@ -22,6 +24,19 @@
 namespace controllerMenus {
 namespace {
 using Process = RE::UI_MESSAGE_RESULTS (*)(RE::IMenu*, RE::UIMessage&);
+
+struct TraceCadence {
+    std::atomic<std::uint64_t> next{};
+    std::atomic<unsigned> samples{};
+
+    bool take(std::uint64_t now, std::uint64_t interval) noexcept {
+        auto boundary = next.load(std::memory_order_relaxed);
+        return samples.load(std::memory_order_relaxed) < 80 && now >= boundary &&
+               next.compare_exchange_strong(boundary, now + interval, std::memory_order_relaxed) &&
+               samples.fetch_add(1, std::memory_order_relaxed) < 80;
+    }
+};
+
 struct Target {
     const char* name;
     std::uintptr_t vtable, process;
@@ -31,6 +46,9 @@ struct Target {
     std::atomic<unsigned> samples{};
     std::atomic_flag foreignCallerLogged{};
     unsigned closeSamples{};
+    std::atomic<bool> traceProcess{};
+    TraceCadence traceUpdates{};
+    std::atomic<unsigned> traceShows{};
     // Accessed only under the engine's message locks. Never dereferenced.
     std::uintptr_t openedIdentity{};
     RE::RefHandle handle{};
@@ -228,6 +246,82 @@ void noteForeignCaller(Target& target, std::uintptr_t caller) noexcept {
     record(line);
 }
 
+template<class Value>
+Value traceRead(const void* object, std::size_t offset) noexcept {
+    Value value{};
+    std::memcpy(&value, static_cast<const std::byte*>(object) + offset, sizeof(value));
+    return value;
+}
+
+struct BookTrace {
+    int mode;
+    unsigned texture;
+};
+
+BookTrace readBookTrace(const RE::IMenu* menu) noexcept {
+    const auto* state = *reinterpret_cast<void* const*>(image + 0x2feb130);
+    // These are the two operands of the native Book startup predicate.
+    return {state ? traceRead<int>(state, 0x74) : -1, unsigned(traceRead<void*>(menu, 0x80) != nullptr)};
+}
+
+struct LockTrace {
+    unsigned initialized;
+    float pickAngle;
+    float lockAngle;
+};
+
+LockTrace readLockTrace(const void* menu) noexcept {
+    // LockpickingMenu VR runtime data begins at +0x58.
+    return {traceRead<unsigned char>(menu, 0x118), traceRead<float>(menu, 0xec), traceRead<float>(menu, 0xf0)};
+}
+
+template<Target& target>
+RE::UI_MESSAGE_RESULTS traceMenuProcess(Process original, RE::IMenu* menu, RE::UIMessage& message,
+                                       std::uintptr_t caller) {
+    // The shared native dispatcher keeps its menu reference until after these returns.
+    constexpr std::uintptr_t stockUpdateReturn = 0xF1B1C0;
+    if ((caller != image + stockShowReturn && caller != image + stockUpdateReturn) ||
+        !menu || traceRead<std::uintptr_t>(menu, 0) != image + target.vtable)
+        return original(menu, message);
+    const auto tick = GetTickCount64();
+    const auto type = message.type.underlying();
+    const bool sample = message.type == RE::UI_MESSAGE_TYPE::kShow
+        ? target.traceShows.fetch_add(1, std::memory_order_relaxed) < 24
+        : message.type == RE::UI_MESSAGE_TYPE::kUpdate && target.traceUpdates.take(tick, 250);
+    if (!sample) return original(menu, message);
+
+    const auto thread = GetCurrentThreadId();
+    const auto flags = menu->menuFlags.underlying();
+    char line[260]{};
+    if constexpr (&target == &book) {
+        const auto before = readBookTrace(menu);
+        const auto result = original(menu, message);
+        const auto outgoing = GetLastError();
+        const auto after = readBookTrace(menu);
+        std::snprintf(line, sizeof(line),
+                      "Book trace tick=%llu tid=%lu message=%u result=%u flags=%x mode=%d->%d texture=%u->%u\n",
+                      tick, thread, type, unsigned(result), flags, before.mode, after.mode, before.texture, after.texture);
+        record(line);
+        SetLastError(outgoing);
+        return result;
+    } else {
+        const auto* engine = *reinterpret_cast<void* const*>(image + 0x2feb7a0);
+        const auto initThread = engine ? traceRead<DWORD>(engine, 0x20) : 0;
+        const auto before = readLockTrace(menu);
+        const auto result = original(menu, message);
+        const auto outgoing = GetLastError();
+        const auto after = readLockTrace(menu);
+        std::snprintf(line, sizeof(line),
+                      "Lock trace tick=%llu tid=%lu initTid=%lu message=%u result=%u flags=%x "
+                      "init=%u->%u pick=%+.3f->%+.3f lock=%+.3f->%+.3f\n",
+                      tick, thread, initThread, type, unsigned(result), flags, before.initialized, after.initialized,
+                      before.pickAngle, after.pickAngle, before.lockAngle, after.lockAngle);
+        record(line);
+        SetLastError(outgoing);
+        return result;
+    }
+}
+
 template<Target& target>
 __declspec(noinline) RE::UI_MESSAGE_RESULTS bridge(RE::IMenu* menu, RE::UIMessage& message) {
     const auto caller = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
@@ -239,7 +333,13 @@ __declspec(noinline) RE::UI_MESSAGE_RESULTS bridge(RE::IMenu* menu, RE::UIMessag
             return RE::UI_MESSAGE_RESULTS::kIgnore;
         }
     }
-    const auto result = target.original.load(std::memory_order_acquire)(menu, message);
+    const auto original = target.original.load(std::memory_order_acquire);
+    const auto result = [&] {
+        if constexpr (&target == &book || &target == &lockpicking)
+            if (target.traceProcess.load(std::memory_order_relaxed))
+                return traceMenuProcess<target>(original, menu, message, caller);
+        return original(menu, message);
+    }();
     if (!active.load(std::memory_order_acquire) || caller != image + stockShowReturn || !menu) {
         if (active.load(std::memory_order_relaxed) && menu && caller != image + stockShowReturn &&
             message.type.underlying() == static_cast<std::uint32_t>(RE::UI_MESSAGE_TYPE::kShow)) {
@@ -250,6 +350,8 @@ __declspec(noinline) RE::UI_MESSAGE_RESULTS bridge(RE::IMenu* menu, RE::UIMessag
         return result;
     }
 
+    if constexpr (&target == &book || &target == &lockpicking)
+        if (!target.installed) return result;  // An observation-only publication.
     const DWORD outgoing = GetLastError();
     const DWORD thread = GetCurrentThreadId();
     const auto* ui = lockedUi(thread);
@@ -471,6 +573,91 @@ bool installJournalInputTrace() noexcept {
     return true;
 }
 
+template<class Function>
+bool publishTrace(std::uintptr_t slotRva, Range code, Function observer) noexcept {
+    if (!rangeMatches(image + code.rva, code.bytes.data(), code.bytes.size())) return false;
+    auto& slot = *reinterpret_cast<Function*>(image + slotRva);
+    const auto original = reinterpret_cast<Function>(image + code.rva);
+    return exchangePointer(slot, original, observer);
+}
+
+TraceCadence lockInputSamples{};
+using LockInput = bool (*)(RE::MenuEventHandler*, RE::ThumbstickEvent*);
+
+bool observeLockInput(RE::MenuEventHandler* handler, RE::ThumbstickEvent* event) {
+    const auto original = reinterpret_cast<LockInput>(image + lockpickingThumbstickCode.rva);
+    const auto tick = GetTickCount64();
+    if (!event || !lockInputSamples.take(tick, 125)) return original(handler, event);
+
+    const auto* menu = reinterpret_cast<const std::byte*>(handler) - 0x40;
+    if (traceRead<std::uintptr_t>(menu, 0) != image + lockpickingVtable) return original(handler, event);
+    const auto before = readLockTrace(menu);
+    const auto device = static_cast<unsigned>(event->GetDevice());
+    const auto id = event->GetIDCode();
+    const auto x = event->xValue;
+    const auto y = event->yValue;
+    const auto result = original(handler, event);
+    const auto outgoing = GetLastError();
+    char line[184]{};
+    std::snprintf(line, sizeof(line),
+                  "Lock stick tick=%llu device=%u id=%u x=%+.3f y=%+.3f used=%u pick=%+.3f lock=%+.3f\n",
+                  tick, device, id, x, y, unsigned(result), before.pickAngle, before.lockAngle);
+    record(line);
+    SetLastError(outgoing);
+    return result;
+}
+
+class StickTraceMenus final : public RE::BSTEventSink<RE::MenuOpenCloseEvent> {
+public:
+    RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* event, EventSource*) override {
+        if (event) {
+            const auto* name = event->menuName.c_str();
+            const unsigned bit = !std::strcmp(name, journal.name) ? 1u : !std::strcmp(name, inventory.name) ? 2u : 0u;
+            if (bit && event->opening) open.fetch_or(bit, std::memory_order_relaxed);
+            if (bit && !event->opening) open.fetch_and(~bit, std::memory_order_relaxed);
+        }
+        return RE::BSEventNotifyControl::kContinue;
+    }
+
+    std::atomic<unsigned> open{};
+};
+
+StickTraceMenus stickTraceMenus;
+using PlayerStick = void (*)(RE::PlayerInputHandler*, RE::ThumbstickEvent*, RE::PlayerControlsData*);
+template<bool Jump>
+TraceCadence playerStickSamples{};
+
+template<bool Jump>
+void observePlayerStick(RE::PlayerInputHandler* handler, RE::ThumbstickEvent* event, RE::PlayerControlsData* data) {
+    constexpr auto code = Jump ? jumpThumbstickCode : sneakThumbstickCode;
+    const auto original = reinterpret_cast<PlayerStick>(image + code.rva);
+    const auto menus = stickTraceMenus.open.load(std::memory_order_relaxed);
+    const auto tick = GetTickCount64();
+    if (!menus || !event || !playerStickSamples<Jump>.take(tick, 125)) {
+        original(handler, event, data);
+        return;
+    }
+    const auto device = static_cast<unsigned>(event->GetDevice());
+    const auto x = event->xValue;
+    const auto y = event->yValue;
+    // Both native handlers use this byte to remember stick activation until neutral.
+    const auto before = traceRead<unsigned char>(handler, 0x11);
+    original(handler, event, data);
+    const auto outgoing = GetLastError();
+    const auto after = traceRead<unsigned char>(handler, 0x11);
+    char line[160]{};
+    std::snprintf(line, sizeof(line), "%s stick tick=%llu menus=%u device=%u x=%+.3f y=%+.3f latch=%u->%u\n",
+                  Jump ? "Jump" : "Sneak", tick, menus, device, x, y, unsigned(before), unsigned(after));
+    record(line);
+    SetLastError(outgoing);
+}
+
+bool matchesTraceRanges(std::span<const Range> ranges) noexcept {
+    return std::all_of(ranges.begin(), ranges.end(), [](Range range) {
+        return rangeMatches(image + range.rva, range.bytes.data(), range.bytes.size());
+    });
+}
+
 bool bindOriginal(Target& target, bool chainForeign) noexcept {
     const auto address = image + target.process;
     if (!rangeMatches(address, target.entry.data(), target.entry.size())) {
@@ -492,6 +679,17 @@ bool publishIndividual(bool chainForeign) noexcept {
     return target.installed;
 }
 
+
+template<Target& target>
+void installProcessTrace(bool unpause, std::span<const Range> ranges, bool chainForeign) noexcept {
+    const bool enabled = matchesTraceRanges(traceDispatchRanges) && matchesTraceRanges(ranges) &&
+        (unpause || (bindOriginal(target, chainForeign) && exchangeSlot(target, target.original.load(), &bridge<target>)));
+    target.traceProcess.store(enabled, std::memory_order_relaxed);
+    char line[112]{};
+    std::snprintf(line, sizeof(line), "%s ProcessMessage trace %s\n", target.name,
+                  !enabled ? "refused" : unpause ? "armed for verified unpause" : "installed with stock flags");
+    record(line);
+}
 
 using Advance = void (*)(RE::IMenu*, float, std::uint32_t);
 
@@ -769,7 +967,7 @@ bool rangeMatches(std::uintptr_t address, const unsigned char* bytes, std::size_
 }
 
 void install(MenuSettings settings, bool chainForeign) noexcept {
-    if ((!settings.any() && !settings.journalInputTrace) || attempted.test_and_set()) return;
+    if ((!settings.any() && !settings.journalInputTrace && !settings.menuDiagnostics) || attempted.test_and_set()) return;
     try {
         if (auto dir = SKSE::log::log_directory()) {
             logHandle = CreateFileW((*dir / L"SkyrimSoulsVR-controller-menus.log").c_str(), GENERIC_WRITE,
@@ -803,7 +1001,10 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
     }
     for (const auto& range : engineRanges) {
         if (!rangeMatches(image + range.rva, range.bytes.data(), range.bytes.size())) {
-            record("Stock engine contract differs; controller menus inactive\n");
+            char line[112]{};
+            std::snprintf(line, sizeof(line), "Stock engine contract differs at RVA 0x%llx; controller menus inactive\n",
+                          static_cast<unsigned long long>(range.rva));
+            record(line);
             return;
         }
     }
@@ -817,6 +1018,22 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
         record(onJournalProbeDesktop() && installJournalInputTrace()
                    ? "Journal input trace enabled for native admission and button dispatch\n"
                    : "Journal input trace refused; stock input retained\n");
+    }
+    if (settings.menuDiagnostics) {
+        if (onJournalProbeDesktop()) {
+            installProcessTrace<book>(settings.book, bookTraceRanges, chainForeign);
+            installProcessTrace<lockpicking>(settings.lockpicking, lockpickingTraceRanges, chainForeign);
+            const bool lock = publishTrace(lockpickingThumbstickSlot, lockpickingThumbstickCode, &observeLockInput);
+            const bool jump = publishTrace(jumpThumbstickSlot, jumpThumbstickCode, &observePlayerStick<true>);
+            const bool sneak = publishTrace(sneakThumbstickSlot, sneakThumbstickCode, &observePlayerStick<false>);
+            if (jump || sneak) registeredUi->AddEventSink(&stickTraceMenus);
+            char line[136]{};
+            std::snprintf(line, sizeof(line), "Stick trace publication: Lockpicking=%u Jump=%u Sneak=%u\n",
+                          unsigned(lock), unsigned(jump), unsigned(sneak));
+            record(line);
+        } else {
+            record("Menu diagnostics refused on this desktop\n");
+        }
     }
     if (!settings.any()) return;
     try {
