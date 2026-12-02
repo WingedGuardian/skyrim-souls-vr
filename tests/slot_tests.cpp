@@ -151,6 +151,87 @@ void testHideDispatch() {
     expect(VirtualFree(memory, 0, MEM_RELEASE) != 0, "release fake UI address ranges");
 }
 
+RE::PlayerInputHandler* expectedStickHandler{};
+RE::ThumbstickEvent* expectedStickEvent{};
+RE::PlayerControlsData* expectedStickData{};
+unsigned stickCalls{};
+
+void fakePlayerStick(RE::PlayerInputHandler* handler, RE::ThumbstickEvent* event, RE::PlayerControlsData* data) {
+    expect(handler == expectedStickHandler && event == expectedStickEvent && data == expectedStickData,
+           "relay preserves native thumbstick call arguments");
+    expect(GetLastError() == 879, "relay preserves last error before the current handler");
+    ++stickCalls;
+}
+
+void testPlayerStickDispatch() {
+    auto* code = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    expect(code != nullptr, "allocate executable PlayerControls relay fixture");
+    constexpr unsigned char entry[] = {
+        0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xf1, // establish stock RSI and Win64 shadow space
+        0x48, 0x8b, 0x01, 0xe8, 48, 0, 0, 0,            // load vtable to RAX and call the relay
+        0x48, 0x83, 0xc4, 0x20, 0x5e, 0xc3
+    };
+    std::memcpy(code, entry, sizeof(entry));
+    const auto relay = makePlayerStickRelay();
+    std::memcpy(code + 64, relay.data(), relay.size());
+    DWORD prior{};
+    expect(VirtualProtect(code, 4096, PAGE_EXECUTE_READ, &prior) != 0, "protect executable stick relay fixture");
+    expect(FlushInstructionCache(GetCurrentProcess(), code, 4096) != 0, "flush stick relay fixture");
+
+    const auto execute = reinterpret_cast<PlayerStick>(code);
+    const PlayerStick table[5]{nullptr, nullptr, nullptr, nullptr, &fakePlayerStick};
+    const PlayerStick* object = table;
+    expectedStickHandler = reinterpret_cast<RE::PlayerInputHandler*>(&object);
+    // The relay reads only these fields. It never constructs a native event,
+    // invokes an event virtual, or accesses the engine's fixed-string pool.
+    struct alignas(RE::ThumbstickEvent) StickEventFixture {
+        std::uintptr_t vtable{};
+        std::uint32_t device{RE::INPUT_DEVICE::kVivePrimary};
+        std::uint32_t eventType{static_cast<std::uint32_t>(RE::INPUT_EVENT_TYPE::kThumbstick)};
+        std::uintptr_t next{}, userEvent{};
+        std::uint32_t idCode{RE::ThumbstickEvent::InputTypes::kRightThumbstick}, pad{};
+        float xValue{}, yValue{};
+    } event;
+    static_assert(sizeof(StickEventFixture) == sizeof(RE::ThumbstickEvent));
+    static_assert(offsetof(StickEventFixture, device) == offsetof(RE::ThumbstickEvent, device));
+    static_assert(offsetof(StickEventFixture, idCode) == offsetof(RE::ThumbstickEvent, idCode));
+    static_assert(offsetof(StickEventFixture, yValue) == offsetof(RE::ThumbstickEvent, yValue));
+    expectedStickEvent = reinterpret_cast<RE::ThumbstickEvent*>(&event);
+    alignas(void*) std::byte dataStorage[16]{};
+    expectedStickData = reinterpret_cast<RE::PlayerControlsData*>(dataStorage);
+
+    auto pulse = [&](float y, unsigned calls, const char* label) {
+        event.yValue = y;
+        SetLastError(879);
+        execute(expectedStickHandler, expectedStickEvent, expectedStickData);
+        expect(stickCalls == calls && GetLastError() == 879, label);
+    };
+    active.store(true);
+    stickTraceMenus.protectJump.store(true);
+    stickTraceMenus.protectSneak.store(true);
+    stickTraceMenus.ownsGameplayInput.store(true);
+
+    const auto tableAddress = reinterpret_cast<std::uintptr_t>(table);
+    image = tableAddress - (sneakThumbstickSlot - 0x20);
+    pulse(-1.0f, 0, "menu crouch is blocked before a foreign Sneak handler runs");
+    stickTraceMenus.ownsGameplayInput.store(false);
+    pulse(-1.0f, 0, "held crouch does not leak after menu close");
+    pulse(0.0f, 1, "neutral is delivered to the current Sneak handler");
+    pulse(-1.0f, 2, "gameplay crouch is restored after neutral");
+    stickTraceMenus.ownsGameplayInput.store(true);
+    image = tableAddress - (jumpThumbstickSlot - 0x20);
+    pulse(0.6f, 3, "non-triggering Jump direction remains forwarded");
+    pulse(1.0f, 3, "menu jump is blocked before a foreign Jump handler runs");
+    image = 0;
+    pulse(1.0f, 4, "other player handlers always keep their current callback");
+
+    active.store(false);
+    stickTraceMenus.protectJump.store(false);
+    stickTraceMenus.protectSneak.store(false);
+    stickTraceMenus.ownsGameplayInput.store(false);
+    expect(VirtualFree(code, 0, MEM_RELEASE) != 0, "release stick relay fixture");
+}
+
 void testSlots() {
     auto* memory = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     expect(memory != nullptr, "allocate fixture data");
@@ -238,6 +319,7 @@ void testSlots() {
     expect(VirtualFree(memory, 0, MEM_RELEASE) != 0, "release fixture data");
     testCloseCall();
     testHideDispatch();
+    testPlayerStickDispatch();
     std::printf("%u Windows slot, close dispatch and forwarding checks passed\n", tests);
 }
 }

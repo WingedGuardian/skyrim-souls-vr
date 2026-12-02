@@ -83,8 +83,9 @@ and Inventory are enabled, their handler installation remains paired. `Container
 looting and container theft. `Pickpocket` controls the separate pickpocket mode. `FollowerGear`
 currently identifies native NPC gear exchanges by the player's teammate flag. Quest scripts can
 also set this flag. Diplomatic Immunity sets it on the hidden gear recipient before forcing the
-actor's inventory open. Keep `FollowerGear=0` to preserve stock pausing in quest handovers while this distinction is
-under review. The four development menu switches default to off when omitted from an older INI.
+actor's inventory open. Ordinary follower trade and forced quest handovers both need to work when
+FollowerGear is enabled. The four development menu switches default to off when omitted from an
+older INI.
 
 Auto-close applies to enabled Containers, Barter, Gift and Pickpocketing. It arms after the player
 comes within range of the current target. An opening with an unresolved or ambiguous target keeps
@@ -108,9 +109,10 @@ Leave `JournalBrowseExperiment=0` for a stock-input trace. Set it to `1` in a se
 `SuppressJumpAndCrouchInMenus=1` enables experimental VR stick protection. It affects only the
 qualified gameplay jump and crouch handlers while a Souls-unpaused menu owns controller input.
 Normal menu scrolling continues. A stick that triggered suppression must return to center before
-the same stick can trigger the gameplay action after closing the menu. The controller-menus log
-reports installation and protection separately for both handlers. This switch defaults off pending
-headset acceptance.
+the same stick can trigger the gameplay action after closing the menu. The patch checks the native
+PlayerControls thumbstick dispatch and leaves both handler slots available to other mods.
+Unsuppressed events continue through the current handler. The controller-menus log reports
+whether the shared guard installed. This switch defaults off pending headset acceptance.
 
 The headset browse experiment confirmed visible world motion. Face-button behavior, settings, MCM, and save/load/quit are unqualified, and Journal stays paused by default.
 
@@ -128,6 +130,14 @@ after the same book is on the stack with a page texture, completed native page s
 the sole pause. If the stock setup or the runtime checks cannot complete, the Book stays
 paused. Timing logs are optional. Page appearance, animation, and the perceived pause
 still need a headset test.
+
+### Item-menu compatibility in development
+
+Replay both item workflows with the relevant unpause options enabled. A weapon recharge
+must open the filled-soul-gem list, accept a valid gem, increase the selected weapon's
+charge, and apply the stock gem consumption rules. A dialogue handover such as Malborn's
+must let the player select and transfer gear, close normally, and advance the quest.
+Ordinary follower exchange should still work in both directions.
 
 ## Building
 

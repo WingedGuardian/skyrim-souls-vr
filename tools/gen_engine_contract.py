@@ -47,6 +47,7 @@ MENU_TRACE_RANGES = {
     # its normal update. The pause setter takes UI, an interned name, and pause.
     "bookDeferredRanges": [(0x881612, 0x2f), (0x8819C0, 0x9F4), (0x882F80, 0x6D4), (0x883660, 0x399),
                            (0xF1BF80, 0x14C)],
+    "playerStickDispatchRanges": [(0x72DC70, 0x1AC)],
     "stickOwnershipRanges": [(0xF1AF3A, 80), (0xF1B06F, 29), (0xF1D000, 40)],
 }
 STOCK_ENGINE = '28fbe6abe4c221c6c9131737fbe8b86ea81638e69f62d9fdb9cbaa653186a0ab'
@@ -57,6 +58,10 @@ def contract(engine):
         if hashlib.sha256(stream.read()).hexdigest() != STOCK_ENGINE:
             raise SystemExit("Unrecognized engine: expected the unpacked Skyrim VR 1.4.15 executable")
     pe = pefile.PE(engine, fast_load=True)
+    stick_at = 0x72DD70
+    stick_word = pe.get_data(stick_at, 8)
+    if stick_at % 8 or stick_word.hex() != "d5488bceff5020eb":
+        raise SystemExit("Unexpected PlayerControls thumbstick dispatch")
     for table, handler in TARGETS.values():
         if pe.get_qword_at_rva(table + 32) != pe.OPTIONAL_HEADER.ImageBase + handler:
             raise SystemExit("Unexpected stock ProcessMessage slot")
@@ -77,6 +82,8 @@ def contract(engine):
             "constexpr std::uintptr_t nativePauseSetter=0xf1bf80, nativeQueueAdd=0x175a10;",
             f"constexpr std::uintptr_t stockCloseCall={close_at}, stockCloseDispatch={close_dispatch};",
             "constexpr std::array<unsigned char,8> stockCloseWord{" + ",".join(map(str, close_bytes)) + "};",
+            f"constexpr std::uintptr_t playerStickWord=0x{stick_at:x};",
+            "constexpr std::array<unsigned char,8> stockPlayerStickWord{" + ",".join(map(str, stick_word)) + "};",
             "struct Range { std::uintptr_t rva; std::span<const unsigned char> bytes; };"]
     text.append(f"constexpr std::uintptr_t containerMode=0x{mode_rva:x}, containerModeCheck=0x{mode_check:x};")
     text.append("constexpr unsigned char containerModeEntry[]={" + ",".join(map(str, mode_bytes)) + "};")

@@ -788,16 +788,17 @@ bool suppressPlayerStick(const RE::ThumbstickEvent& event) noexcept {
 }
 
 template<bool Jump>
-void observePlayerStick(RE::PlayerInputHandler* handler, RE::ThumbstickEvent* event, RE::PlayerControlsData* data) {
-    constexpr auto code = Jump ? jumpThumbstickCode : sneakThumbstickCode;
-    const auto original = reinterpret_cast<PlayerStick>(image + code.rva);
-    const bool protect = (Jump ? stickTraceMenus.protectJump : stickTraceMenus.protectSneak)
-        .load(std::memory_order_acquire);
+void handlePlayerStick(PlayerStick original, RE::PlayerInputHandler* handler,
+                       RE::ThumbstickEvent* event, RE::PlayerControlsData* data) {
+    const auto incoming = GetLastError();
+    const bool protect = active.load(std::memory_order_acquire) &&
+        (Jump ? stickTraceMenus.protectJump : stickTraceMenus.protectSneak).load(std::memory_order_acquire);
     const bool suppressed = protect && event && suppressPlayerStick<Jump>(*event);
     const auto menus = stickTraceMenus.open.load(std::memory_order_relaxed);
     const auto tick = GetTickCount64();
     if (!stickTraceMenus.trace.load(std::memory_order_relaxed) ||
         !menus || !event || !playerStickSamples<Jump>.take(tick, 125)) {
+        SetLastError(incoming);
         if (!suppressed) original(handler, event, data);
         return;
     }
@@ -806,6 +807,7 @@ void observePlayerStick(RE::PlayerInputHandler* handler, RE::ThumbstickEvent* ev
     const auto y = event->yValue;
     // Both native handlers use this byte to remember stick activation until neutral.
     const auto before = traceRead<unsigned char>(handler, 0x11);
+    SetLastError(incoming);
     if (!suppressed) original(handler, event, data);
     const auto outgoing = GetLastError();
     const auto after = traceRead<unsigned char>(handler, 0x11);
@@ -816,10 +818,66 @@ void observePlayerStick(RE::PlayerInputHandler* handler, RE::ThumbstickEvent* ev
     SetLastError(outgoing);
 }
 
+template<bool Jump>
+void observePlayerStick(RE::PlayerInputHandler* handler, RE::ThumbstickEvent* event, RE::PlayerControlsData* data) {
+    constexpr auto code = Jump ? jumpThumbstickCode : sneakThumbstickCode;
+    handlePlayerStick<Jump>(reinterpret_cast<PlayerStick>(image + code.rva), handler, event, data);
+}
+
+void dispatchPlayerStick(RE::PlayerInputHandler* handler, RE::ThumbstickEvent* event,
+                         RE::PlayerControlsData* data, PlayerStick original) {
+    constexpr std::uintptr_t thumbstickOffset = 4 * sizeof(void*);
+    const auto table = traceRead<std::uintptr_t>(handler, 0);
+    if (table == image + jumpThumbstickSlot - thumbstickOffset)
+        return handlePlayerStick<true>(original, handler, event, data);
+    if (table == image + sneakThumbstickSlot - thumbstickOffset)
+        return handlePlayerStick<false>(original, handler, event, data);
+    original(handler, event, data);
+}
+
+using PlayerStickRelay = std::array<unsigned char, 21>;
+
+PlayerStickRelay makePlayerStickRelay() noexcept {
+    PlayerStickRelay relay{
+        0x48, 0x8b, 0xce,                     // mov rcx,rsi (handler)
+        0x4c, 0x8b, 0x48, 0x20,               // mov r9,[rax+20h] (current virtual target)
+        0xff, 0x25, 0, 0, 0, 0               // jmp qword ptr [rip]
+    };
+    const auto destination = reinterpret_cast<std::uintptr_t>(&dispatchPlayerStick);
+    std::memcpy(relay.data() + 13, &destination, sizeof(destination));
+    return relay;
+}
+
 bool matchesTraceRanges(std::span<const Range> ranges) noexcept {
     return std::all_of(ranges.begin(), ranges.end(), [](Range range) {
         return rangeMatches(image + range.rva, range.bytes.data(), range.bytes.size());
     });
+}
+
+bool installPlayerStickGuard() noexcept {
+    if (!matchesTraceRanges(playerStickDispatchRanges)) return false;
+    auto& trampoline = SKSE::GetTrampoline();
+    if (trampoline.free_size() < sizeof(PlayerStickRelay)) return false;
+    try {
+        auto* relay = trampoline.allocate<PlayerStickRelay>();
+        const auto site = image + playerStickWord;
+        const auto displacement = reinterpret_cast<std::intptr_t>(relay) - static_cast<std::intptr_t>(site + 7);
+        if (displacement < std::numeric_limits<std::int32_t>::min() ||
+            displacement > std::numeric_limits<std::int32_t>::max()) return false;
+        *relay = makePlayerStickRelay();
+        if (!FlushInstructionCache(GetCurrentProcess(), relay, sizeof(PlayerStickRelay))) return false;
+        auto patch = stockPlayerStickWord;
+        // Keep the prior instruction tail and jump opcode. Relocate mov rcx,rsi
+        // into the relay so the CALL can occupy the original six-byte pair.
+        patch[1] = 0x90;
+        patch[2] = 0xe8;
+        const auto relative = static_cast<std::int32_t>(displacement);
+        std::memcpy(patch.data() + 3, &relative, sizeof(relative));
+        return exchangeCloseCall(reinterpret_cast<void*>(site), std::bit_cast<std::uint64_t>(stockPlayerStickWord),
+                                 std::bit_cast<std::uint64_t>(patch));
+    } catch (...) {
+        return false;
+    }
 }
 
 bool bindOriginal(Target& target, bool chainForeign) noexcept {
@@ -1280,19 +1338,25 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
         record("Stick protection refused: native menu event ownership differs\n");
     bool menuSinkInstalled = false;
     if (protect || diagnose) {
-        const bool jump = publishTrace(jumpThumbstickSlot, jumpThumbstickCode, &observePlayerStick<true>);
-        const bool sneak = publishTrace(sneakThumbstickSlot, sneakThumbstickCode, &observePlayerStick<false>);
-        if (jump || sneak) {
+        const bool guarded = protect && installPlayerStickGuard();
+        // Observation-only mode also works with all menu options disabled,
+        // when the plugin has no trampoline. Never layer a trace over the guard.
+        const bool observeJump = !protect && diagnose &&
+            publishTrace(jumpThumbstickSlot, jumpThumbstickCode, &observePlayerStick<true>);
+        const bool observeSneak = !protect && diagnose &&
+            publishTrace(sneakThumbstickSlot, sneakThumbstickCode, &observePlayerStick<false>);
+        if (guarded || observeJump || observeSneak) {
             registeredUi->AddEventSink(&stickTraceMenus);
             menuSinkInstalled = true;
             stickTraceMenus.trace.store(diagnose, std::memory_order_relaxed);
-            stickTraceMenus.protectJump.store(protect && jump, std::memory_order_release);
-            stickTraceMenus.protectSneak.store(protect && sneak, std::memory_order_release);
+            stickTraceMenus.protectJump.store(guarded, std::memory_order_release);
+            stickTraceMenus.protectSneak.store(guarded, std::memory_order_release);
         }
-        char line[136]{};
-        std::snprintf(line, sizeof(line), "Stick handlers installed Jump=%u Sneak=%u; protected Jump=%u Sneak=%u\n",
-                      unsigned(jump), unsigned(sneak), unsigned(protect && jump), unsigned(protect && sneak));
-        record(line);
+        if (protect)
+            record(guarded ? "Jump and Sneak protected through native PlayerControls dispatch\n"
+                           : "Stick protection refused: native PlayerControls dispatch differs or could not publish\n");
+        if (observeJump) record("Jump observation installed\n");
+        if (observeSneak) record("Sneak observation installed\n");
     }
     if (!settings.any()) return;
     try {
