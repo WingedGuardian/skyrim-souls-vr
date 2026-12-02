@@ -16,6 +16,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <limits>
 #include <cstdio>
 #include "menu_policy.hpp"
@@ -114,9 +115,40 @@ const RE::UI* lockedUi(DWORD thread) noexcept {
 using EventSource = RE::BSTEventSource<RE::MenuOpenCloseEvent>;
 RE::UI* registeredUi{};
 
+using BookClock = std::chrono::steady_clock;
+struct BookOpeningTrace {
+    // Protected by the same native UI lock used for the message and movie paths.
+    std::uintptr_t identity{};
+    BookClock::time_point shown{};
+    bool advanced{};
+    bool textureReady{};
+};
+BookOpeningTrace bookOpeningTrace{};
+bool bookAdvanceTraceInstalled{};
+unsigned bookTimingSamples{};
+
+double bookElapsedMilliseconds() noexcept {
+    return std::chrono::duration<double, std::milli>(BookClock::now() - bookOpeningTrace.shown).count();
+}
+
 bool offStack(const RE::UI& ui, const RE::IMenu* menu) noexcept {
     return std::none_of(ui.menuStack.begin(), ui.menuStack.end(),
                         [menu](const auto& entry) { return entry.get() == menu; });
+}
+
+void finishBookOpeningTrace(const RE::UI& ui, const RE::MenuOpenCloseEvent& event) noexcept {
+    if (!bookOpeningTrace.identity || std::strcmp(event.menuName.c_str(), book.name) ||
+        !offStack(ui, reinterpret_cast<const RE::IMenu*>(bookOpeningTrace.identity))) return;
+    if (bookOpeningTrace.shown != BookClock::time_point{}) {
+        char line[144]{};
+        std::snprintf(line, sizeof(line), "Book timing close elapsed_ms=%.3f advance_seen=%u texture_seen=%u\n",
+                      bookElapsedMilliseconds(), unsigned(bookOpeningTrace.advanced),
+                      unsigned(bookOpeningTrace.textureReady));
+        record(line);
+    } else {
+        record("Book timing close: native paused insertion was not witnessed\n");
+    }
+    bookOpeningTrace = {};
 }
 
 using DispatchClose = void (*)(EventSource*, const RE::MenuOpenCloseEvent*);
@@ -148,6 +180,7 @@ void __declspec(noinline) dispatchClose(EventSource* source, const RE::MenuOpenC
         event && !event->opening) {
         const auto* ui = lockedUi(GetCurrentThreadId());
         if (ui && ui == registeredUi && source == static_cast<EventSource*>(registeredUi)) {
+            finishBookOpeningTrace(*ui, *event);
             for (auto* target : targets) {
                 if (!target->openedIdentity || std::strcmp(event->menuName.c_str(), target->name)) continue;
                 // Native removal already consumed the pause bit. Resolve the cache
@@ -378,6 +411,14 @@ __declspec(noinline) RE::UI_MESSAGE_RESULTS bridge(RE::IMenu* menu, RE::UIMessag
                 if (!initialized && target.samples.load(std::memory_order_relaxed) < 12)
                     record(&target == &book ? "Book startup incomplete; stock pause retained\n"
                                            : "Lockpicking startup incomplete; stock pause retained\n");
+                if constexpr (&target == &book) {
+                    if (!initialized && bookAdvanceTraceInstalled && (before & pauseBit) &&
+                        (result == RE::UI_MESSAGE_RESULTS::kHandled || result == RE::UI_MESSAGE_RESULTS::kPassOn) &&
+                        bookTimingSamples < 12) {
+                        ++bookTimingSamples;
+                        bookOpeningTrace = {reinterpret_cast<std::uintptr_t>(menu)};
+                    }
+                }
                 ready = initialized;
             }
         }
@@ -645,6 +686,9 @@ public:
         if (event) {
             const auto* name = event->menuName.c_str();
             unsigned bit{};
+            if (event->opening && !std::strcmp(name, book.name) &&
+                active.load(std::memory_order_acquire) && bookAdvanceTraceInstalled)
+                markBookPauseStart(source);
             if (!std::strcmp(name, journal.name)) bit = 1;
             if (!std::strcmp(name, inventory.name)) bit = 2;
             if (!std::strcmp(name, container.name)) bit = 4;
@@ -661,6 +705,22 @@ public:
     std::atomic<bool> trace{}, protectJump{}, protectSneak{};
 
 private:
+    static void markBookPauseStart(EventSource* source) noexcept {
+        if (source != static_cast<EventSource*>(registeredUi)) return;
+        const auto* ui = lockedUi(GetCurrentThreadId());
+        if (!ui || ui != registeredUi || !ui->numPausesGame || !bookOpeningTrace.identity ||
+            bookOpeningTrace.shown != BookClock::time_point{}) return;
+        // Native Open is emitted after stacking the menu and incrementing the pause count.
+        for (const auto& entry : ui->menuStack) {
+            const auto* menu = entry.get();
+            if (menu && reinterpret_cast<std::uintptr_t>(menu) == bookOpeningTrace.identity &&
+                menu->menuFlags.all(RE::IMenu::Flag::kOnStack, RE::IMenu::Flag::kPausesGame)) {
+                bookOpeningTrace.shown = BookClock::now();
+                break;
+            }
+        }
+    }
+
     static bool ownsControllerInput(EventSource* source) noexcept {
         if (!active.load(std::memory_order_acquire) || source != static_cast<EventSource*>(registeredUi))
             return false;
@@ -919,6 +979,36 @@ const RE::UI* idleMovieUi(DWORD thread) noexcept {
     return lock[0] == thread && lock[1] == 1 ? reinterpret_cast<const RE::UI*>(ui) : nullptr;
 }
 
+void __declspec(noinline) traceBookAdvance(RE::IMenu* menu, float interval, std::uint32_t currentTime) {
+    const auto caller = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
+    reinterpret_cast<Advance>(image + bookAdvanceCode.rva)(menu, interval, currentTime);
+    const auto outgoing = GetLastError();
+    if (active.load(std::memory_order_acquire) && caller == image + movieAdvanceReturn &&
+        bookAdvanceTraceInstalled && menu) {
+        const auto thread = GetCurrentThreadId();
+        const auto* messageUi = lockedUi(thread);
+        const auto* ui = messageUi ? messageUi : idleMovieUi(thread);
+        if (ui && ui == registeredUi && bookOpeningTrace.identity == reinterpret_cast<std::uintptr_t>(menu) &&
+            bookOpeningTrace.shown != BookClock::time_point{} && !bookOpeningTrace.textureReady && traceRead<std::uintptr_t>(menu, 0) == image + bookVtable &&
+            menu->menuFlags.all(RE::IMenu::Flag::kOnStack) && !offStack(*ui, menu)) {
+            const auto snapshot = readBookTrace(menu);
+            if (!bookOpeningTrace.advanced || snapshot.texture) {
+                const auto* main = *reinterpret_cast<void* const*>(image + 0x2feb7a0);
+                const auto mainThread = main ? traceRead<DWORD>(main, 0x20) : 0;
+                char line[190]{};
+                std::snprintf(line, sizeof(line),
+                              "Book timing advance elapsed_ms=%.3f texture=%u jobs=%d tid=%lu main=%lu locks=%s pauses=%u\n",
+                              bookElapsedMilliseconds(), snapshot.texture, snapshot.mode, thread, mainThread,
+                              messageUi ? "message" : "movie", ui->numPausesGame);
+                record(line);
+                bookOpeningTrace.advanced = true;
+                bookOpeningTrace.textureReady = snapshot.texture != 0;
+            }
+        }
+    }
+    SetLastError(outgoing);
+}
+
 bool queueEmpty(RE::UIMessageQueue& queue) noexcept {
     auto& native = queue.messages;
     static_assert(offsetof(RE::BSTCommonMessageQueue<RE::UIMessage*>, lock) == 8);
@@ -1110,11 +1200,13 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
     const bool protect = settings.suppressJumpAndCrouch && settings.any() && matchesTraceRanges(stickOwnershipRanges);
     if (settings.suppressJumpAndCrouch && settings.any() && !protect)
         record("Stick protection refused: native menu event ownership differs\n");
+    bool menuSinkInstalled = false;
     if (protect || diagnose) {
         const bool jump = publishTrace(jumpThumbstickSlot, jumpThumbstickCode, &observePlayerStick<true>);
         const bool sneak = publishTrace(sneakThumbstickSlot, sneakThumbstickCode, &observePlayerStick<false>);
         if (jump || sneak) {
             registeredUi->AddEventSink(&stickTraceMenus);
+            menuSinkInstalled = true;
             stickTraceMenus.trace.store(diagnose, std::memory_order_relaxed);
             stickTraceMenus.protectJump.store(protect && jump, std::memory_order_release);
             stickTraceMenus.protectSneak.store(protect && sneak, std::memory_order_release);
@@ -1195,6 +1287,14 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
         record("Lockpicking initialization contract differs; Lockpicking stays stock\n");
     else
         publishVerified.operator()<lockpicking>(settings.lockpicking, lockpickingFlags);
+    if (diagnose && book.installed) {
+        constexpr Range movieContext[]{{0xF1B45C, closeCodef1b45c}, {0xF1B68E, closeCodef1b68e},
+                                       {movieAdvance, closeCodef2a440}};
+        bookAdvanceTraceInstalled = matchesTraceRanges(movieContext) && matchesTraceRanges(stickOwnershipRanges) &&
+                                    publishTrace(bookAdvanceSlot, bookAdvanceCode, &traceBookAdvance);
+        record(bookAdvanceTraceInstalled ? "Book native AdvanceMovie timing installed\n"
+                                        : "Book timing refused: native movie ownership or slot differs\n");
+    }
     publishVerified.operator()<training>(settings.training, trainingFlags);
     if (settings.journalBrowseExperiment) {
         const bool verified = rangeMatches(image + journalFlags.rva, journalFlags.bytes.data(), journalFlags.bytes.size());
@@ -1202,6 +1302,7 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
         record(enabled ? "Journal Menu enabled for a browse experiment\n"
                        : "Journal Menu browse experiment refused; stock pause retained\n");
     }
+    if (bookAdvanceTraceInstalled && !menuSinkInstalled) registeredUi->AddEventSink(&stickTraceMenus);
     installDistance();
     const bool installed = std::any_of(targets.begin(), targets.end(), [](auto* target) { return target->installed; });
     active.store(ownsCloseCall() && (paired || installed), std::memory_order_release);

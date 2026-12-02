@@ -114,6 +114,11 @@ The headset browse experiment confirmed visible world motion. Face-button behavi
 
 `MenuDiagnostics=1` enables bounded observation of Book and Lockpicking native Show and Update, signed Lockpicking stick input, and the native jump and crouch stick callbacks while Journal, Inventory, or a Container Menu is open. It also requires `ControllerMenus=1` and defaults off. A Book sample records the native startup state and whether a page texture exists. A Lockpicking sample records the current and expected initialization thread, initialization state, and native pick and lock angles. The traces can run with stock or experimental menu flags and forward the original input and message calls. A jump or crouch latch transition shows native handler state and should be compared with visible gameplay. Use the same DLL and controller settings in both comparisons.
 
+When Book is enabled with menu diagnostics, a verified native Book movie callback measures
+milliseconds from the native paused insertion event to the first observed frame advance and page
+texture. A close line records whether either milestone was seen. These timings measure readiness
+while the stock pause is held. Visual rendering and the native pause release are separate checks.
+
 ## Building
 
 1. Build CommonLibSSE-NG (alandtse) at commit `729c75cdae6d9917a62e4175e369d71ba3e94a52`, with hde64 from

@@ -31,7 +31,8 @@ CONSTRUCTOR_FLAGS = {
     "training": (0x8FB376, 0x409),
     "journal": (0x92D23B, 0x40F2B),
 }
-INPUT_SLOTS = {
+TRACE_SLOTS = {
+    "bookAdvance": (0x172F8A0, 5, 0x8823C0, 0x48),
     "journalCanProcess": (0x174E2D8, 1, 0x92E2F0, 24),
     "journalProcessButton": (0x174E2D8, 8, 0x92E670, 24),
     "lockpickingThumbstick": (0x1739FD0, 6, 0x8C4270, 0xAA),
@@ -128,7 +129,7 @@ def contract(engine):
             raise SystemExit(f"Short {name} handler range")
         text.append(f"constexpr std::uintptr_t {name}Vtable=0x{table:x}, {name}Process=0x{handler:x};")
         text.append(f"constexpr unsigned char {name}Entry[]={{" + ",".join(map(str, entry)) + "};")
-    for name, (table, index, rva, length) in INPUT_SLOTS.items():
+    for name, (table, index, rva, length) in TRACE_SLOTS.items():
         slot = table + 8 * index
         if pe.get_qword_at_rva(slot) != pe.OPTIONAL_HEADER.ImageBase + rva:
             raise SystemExit(f"Unexpected {name} slot")
