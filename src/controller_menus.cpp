@@ -91,6 +91,7 @@ HANDLE logHandle = INVALID_HANDLE_VALUE;
 
 static_assert(offsetof(RE::IMenu, menuFlags) == 0x1c);
 static_assert(static_cast<unsigned>(RE::UI_MESSAGE_TYPE::kShow) == 1);
+static_assert(static_cast<unsigned>(RE::UI_MESSAGE_TYPE::kUpdate) == 0);
 static_assert(static_cast<unsigned>(RE::UI_MESSAGE_RESULTS::kIgnore) == 1);
 static_assert(static_cast<unsigned>(RE::UI_MENU_FLAGS::kPausesGame) == pauseBit);
 static_assert(static_cast<unsigned>(RE::UI_MENU_FLAGS::kOnStack) == onStackBit);
@@ -122,9 +123,13 @@ struct BookOpeningTrace {
     BookClock::time_point shown{};
     bool advanced{};
     bool textureReady{};
+    bool logTiming{};
+    bool updateRequested{};
 };
 BookOpeningTrace bookOpeningTrace{};
 bool bookAdvanceTraceInstalled{};
+bool bookTimingEnabled{};
+bool bookDeferredEnabled{};
 unsigned bookTimingSamples{};
 
 double bookElapsedMilliseconds() noexcept {
@@ -139,13 +144,13 @@ bool offStack(const RE::UI& ui, const RE::IMenu* menu) noexcept {
 void finishBookOpeningTrace(const RE::UI& ui, const RE::MenuOpenCloseEvent& event) noexcept {
     if (!bookOpeningTrace.identity || std::strcmp(event.menuName.c_str(), book.name) ||
         !offStack(ui, reinterpret_cast<const RE::IMenu*>(bookOpeningTrace.identity))) return;
-    if (bookOpeningTrace.shown != BookClock::time_point{}) {
+    if (bookOpeningTrace.logTiming && bookOpeningTrace.shown != BookClock::time_point{}) {
         char line[144]{};
         std::snprintf(line, sizeof(line), "Book timing close elapsed_ms=%.3f advance_seen=%u texture_seen=%u\n",
                       bookElapsedMilliseconds(), unsigned(bookOpeningTrace.advanced),
                       unsigned(bookOpeningTrace.textureReady));
         record(line);
-    } else {
+    } else if (bookOpeningTrace.logTiming) {
         record("Book timing close: native paused insertion was not witnessed\n");
     }
     bookOpeningTrace = {};
@@ -315,9 +320,9 @@ LockTrace readLockTrace(const void* menu) noexcept {
 template<Target& target>
 RE::UI_MESSAGE_RESULTS traceMenuProcess(Process original, RE::IMenu* menu, RE::UIMessage& message,
                                        std::uintptr_t caller) {
-    // The shared native dispatcher keeps its menu reference until after these returns.
-    constexpr std::uintptr_t stockUpdateReturn = 0xF1B1C0;
-    if ((caller != image + stockShowReturn && caller != image + stockUpdateReturn) ||
+    // The shared dispatcher keeps its menu reference through both Update arms.
+    if ((caller != image + stockShowReturn && caller != image + stackedUpdateReturn &&
+         caller != image + cachedUpdateReturn) ||
         !menu || traceRead<std::uintptr_t>(menu, 0) != image + target.vtable)
         return original(menu, message);
     const auto tick = GetTickCount64();
@@ -359,6 +364,8 @@ RE::UI_MESSAGE_RESULTS traceMenuProcess(Process original, RE::IMenu* menu, RE::U
     }
 }
 
+void releaseBookPause(RE::IMenu* menu, RE::UIMessage& message, RE::UI_MESSAGE_RESULTS result) noexcept;
+
 template<Target& target>
 __declspec(noinline) RE::UI_MESSAGE_RESULTS bridge(RE::IMenu* menu, RE::UIMessage& message) {
     const auto caller = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
@@ -377,6 +384,14 @@ __declspec(noinline) RE::UI_MESSAGE_RESULTS bridge(RE::IMenu* menu, RE::UIMessag
                 return traceMenuProcess<target>(original, menu, message, caller);
         return original(menu, message);
     }();
+    if constexpr (&target == &book) {
+        if (active.load(std::memory_order_acquire) && bookDeferredEnabled && menu &&
+            caller == image + stackedUpdateReturn && message.type == RE::UI_MESSAGE_TYPE::kUpdate) {
+            const auto outgoing = GetLastError();
+            releaseBookPause(menu, message, result);
+            SetLastError(outgoing);
+        }
+    }
     if (!active.load(std::memory_order_acquire) || caller != image + stockShowReturn || !menu) {
         if (active.load(std::memory_order_relaxed) && menu && caller != image + stockShowReturn &&
             message.type.underlying() == static_cast<std::uint32_t>(RE::UI_MESSAGE_TYPE::kShow)) {
@@ -412,14 +427,20 @@ __declspec(noinline) RE::UI_MESSAGE_RESULTS bridge(RE::IMenu* menu, RE::UIMessag
                     record(&target == &book ? "Book startup incomplete; stock pause retained\n"
                                            : "Lockpicking startup incomplete; stock pause retained\n");
                 if constexpr (&target == &book) {
-                    if (!initialized && bookAdvanceTraceInstalled && (before & pauseBit) &&
-                        (result == RE::UI_MESSAGE_RESULTS::kHandled || result == RE::UI_MESSAGE_RESULTS::kPassOn) &&
-                        bookTimingSamples < 12) {
-                        ++bookTimingSamples;
+                    const bool measure = bookTimingEnabled && bookTimingSamples < 12;
+                    if (bookAdvanceTraceInstalled && (bookDeferredEnabled || (!initialized && measure)) &&
+                        (before & (pauseBit | onStackBit | freezeBits)) == pauseBit &&
+                        (result == RE::UI_MESSAGE_RESULTS::kHandled || result == RE::UI_MESSAGE_RESULTS::kPassOn)) {
                         bookOpeningTrace = {reinterpret_cast<std::uintptr_t>(menu)};
+                        bookOpeningTrace.logTiming = measure;
+                        if (measure) ++bookTimingSamples;
                     }
+                    // With the deferred option, even a pre-existing texture does
+                    // not substitute for page setup and normal insertion.
+                    ready = initialized && !configuredMenus.bookDeferredUnpause;
+                } else {
+                    ready = initialized;
                 }
-                ready = initialized;
             }
         }
         bool followerOpening = false;
@@ -695,9 +716,13 @@ public:
             if (bit && event->opening) open.fetch_or(bit, std::memory_order_relaxed);
             if (bit && !event->opening) open.fetch_and(~bit, std::memory_order_relaxed);
         }
-        if (protectJump.load(std::memory_order_relaxed) || protectSneak.load(std::memory_order_relaxed))
-            ownsGameplayInput.store(event && ownsControllerInput(source), std::memory_order_release);
+        refreshControllerInput(event ? source : nullptr);
         return RE::BSEventNotifyControl::kContinue;
+    }
+
+    void refreshControllerInput(EventSource* source) noexcept {
+        if (protectJump.load(std::memory_order_relaxed) || protectSneak.load(std::memory_order_relaxed))
+            ownsGameplayInput.store(source && ownsControllerInput(source), std::memory_order_release);
     }
 
     std::atomic<unsigned> open{};
@@ -979,6 +1004,44 @@ const RE::UI* idleMovieUi(DWORD thread) noexcept {
     return lock[0] == thread && lock[1] == 1 ? reinterpret_cast<const RE::UI*>(ui) : nullptr;
 }
 
+bool queueEmpty(RE::UIMessageQueue& queue) noexcept;
+bool recognizedQueue(const RE::UIMessageQueue& queue) noexcept;
+
+bool currentBook(const RE::UI& ui, const RE::IMenu* menu) noexcept {
+    return ui.numPausesGame == 1 && bookOpeningTrace.identity == reinterpret_cast<std::uintptr_t>(menu) &&
+           bookOpeningTrace.shown != BookClock::time_point{} && !book.openedIdentity &&
+           traceRead<std::uintptr_t>(menu, 0) == image + bookVtable &&
+           menu->menuFlags.all(RE::IMenu::Flag::kOnStack, RE::IMenu::Flag::kPausesGame) && !offStack(ui, menu);
+}
+
+void releaseBookPause(RE::IMenu* menu, RE::UIMessage& message, RE::UI_MESSAGE_RESULTS result) noexcept {
+    if (message.data || result != RE::UI_MESSAGE_RESULTS::kHandled || !ownsCloseCall() || !ownsTarget<book>()) return;
+    const auto* ui = lockedUi(GetCurrentThreadId());
+    if (!ui || ui != registeredUi || !bookOpeningTrace.updateRequested || !currentBook(*ui, menu) ||
+        !bookCanRelease(menu->menuFlags.underlying(), ui->numPausesGame,
+                        traceRead<void*>(menu, 0x80) != nullptr, traceRead<unsigned char>(menu, 0xa6) == 1)) return;
+    const auto& name = message.menu;
+    if (std::strcmp(name.c_str(), book.name) != 0) return;
+    const auto found = ui->menuMap.find(name);
+    if (found == ui->menuMap.end() || found->second.menu.get() != menu ||
+        !rangeMatches(image + nativePauseSetter, traceCodef1bf80, sizeof(traceCodef1bf80))) return;
+
+    // Publish ownership before the setter emits MenuModeChange. Reentrant
+    // close can then retire the same opening through the normal close bridge.
+    const auto identity = bookOpeningTrace.identity;
+    book.openedIdentity = identity;
+    using SetPause = void (*)(RE::UI*, const RE::BSFixedString&, bool);
+    reinterpret_cast<SetPause>(image + nativePauseSetter)(registeredUi, name, false);
+    if (book.openedIdentity == identity) {
+        if (menu->menuFlags.all(RE::IMenu::Flag::kPausesGame)) {
+            book.openedIdentity = 0;
+            return;
+        }
+        stickTraceMenus.refreshControllerInput(static_cast<EventSource*>(registeredUi));
+    }
+    record("Book released native pause after page setup\n");
+}
+
 void __declspec(noinline) traceBookAdvance(RE::IMenu* menu, float interval, std::uint32_t currentTime) {
     const auto caller = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
     reinterpret_cast<Advance>(image + bookAdvanceCode.rva)(menu, interval, currentTime);
@@ -989,10 +1052,12 @@ void __declspec(noinline) traceBookAdvance(RE::IMenu* menu, float interval, std:
         const auto* messageUi = lockedUi(thread);
         const auto* ui = messageUi ? messageUi : idleMovieUi(thread);
         if (ui && ui == registeredUi && bookOpeningTrace.identity == reinterpret_cast<std::uintptr_t>(menu) &&
-            bookOpeningTrace.shown != BookClock::time_point{} && !bookOpeningTrace.textureReady && traceRead<std::uintptr_t>(menu, 0) == image + bookVtable &&
+            bookOpeningTrace.shown != BookClock::time_point{} &&
+            traceRead<std::uintptr_t>(menu, 0) == image + bookVtable &&
             menu->menuFlags.all(RE::IMenu::Flag::kOnStack) && !offStack(*ui, menu)) {
             const auto snapshot = readBookTrace(menu);
-            if (!bookOpeningTrace.advanced || snapshot.texture) {
+            if (bookOpeningTrace.logTiming && !bookOpeningTrace.textureReady &&
+                (!bookOpeningTrace.advanced || snapshot.texture)) {
                 const auto* main = *reinterpret_cast<void* const*>(image + 0x2feb7a0);
                 const auto mainThread = main ? traceRead<DWORD>(main, 0x20) : 0;
                 char line[190]{};
@@ -1003,6 +1068,19 @@ void __declspec(noinline) traceBookAdvance(RE::IMenu* menu, float interval, std:
                 record(line);
                 bookOpeningTrace.advanced = true;
                 bookOpeningTrace.textureReady = snapshot.texture != 0;
+            }
+            if (bookDeferredEnabled && !messageUi && !bookOpeningTrace.updateRequested &&
+                ownsCloseCall() && ownsTarget<book>() && currentBook(*ui, menu)) {
+                auto* queue = RE::UIMessageQueue::GetSingleton();
+                // Wait for the queue to drain. A normal Update has no payload
+                // or identity. Release still requires the current opening.
+                if (queue && recognizedQueue(*queue) && queueEmpty(*queue)) {
+                    bookOpeningTrace.updateRequested = true;
+                    using AddMessage = void (*)(RE::UIMessageQueue*, const RE::BSFixedString&,
+                                                RE::UI_MESSAGE_TYPE, RE::IUIMessageData*);
+                    reinterpret_cast<AddMessage>(image + nativeQueueAdd)(
+                        queue, RE::BSFixedString(book.name), RE::UI_MESSAGE_TYPE::kUpdate, nullptr);
+                }
             }
         }
     }
@@ -1287,13 +1365,30 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
         record("Lockpicking initialization contract differs; Lockpicking stays stock\n");
     else
         publishVerified.operator()<lockpicking>(settings.lockpicking, lockpickingFlags);
-    if (diagnose && book.installed) {
+    if ((diagnose || settings.bookDeferredUnpause) && book.installed) {
         constexpr Range movieContext[]{{0xF1B45C, closeCodef1b45c}, {0xF1B68E, closeCodef1b68e},
                                        {movieAdvance, closeCodef2a440}};
-        bookAdvanceTraceInstalled = matchesTraceRanges(movieContext) && matchesTraceRanges(stickOwnershipRanges) &&
+        // Reuse the native queue verified for distance close. For stacked
+        // Update the dispatcher retains a menu reference, and stock Fader
+        // calls this same pause setter from its own stacked Update handler.
+        constexpr Range bookQueueContext[]{{nativeQueueAdd, closeCode175a10}, {0xf1f210, closeCodef1f210},
+                                           {0xf1f260, closeCodef1f260}, {0xf1e640, closeCodef1e640},
+                                           {0xf1e6b0, closeCodef1e6b0}};
+        const bool deferred = settings.bookDeferredUnpause &&
+            book.original.load(std::memory_order_acquire) == reinterpret_cast<Process>(image + bookProcess) &&
+            matchesTraceRanges(traceDispatchRanges) && matchesTraceRanges(bookDeferredRanges) &&
+            matchesTraceRanges(bookQueueContext);
+        bookAdvanceTraceInstalled = (diagnose || deferred) && matchesTraceRanges(movieContext) &&
+                                    matchesTraceRanges(stickOwnershipRanges) &&
                                     publishTrace(bookAdvanceSlot, bookAdvanceCode, &traceBookAdvance);
-        record(bookAdvanceTraceInstalled ? "Book native AdvanceMovie timing installed\n"
-                                        : "Book timing refused: native movie ownership or slot differs\n");
+        bookTimingEnabled = diagnose && bookAdvanceTraceInstalled;
+        bookDeferredEnabled = deferred && bookAdvanceTraceInstalled;
+        if (diagnose)
+            record(bookTimingEnabled ? "Book native AdvanceMovie timing installed\n"
+                                     : "Book timing refused: native movie ownership or slot differs\n");
+        if (settings.bookDeferredUnpause)
+            record(bookDeferredEnabled ? "Book deferred pause release armed\n"
+                                       : "Book deferred pause release refused; stock pause retained\n");
     }
     publishVerified.operator()<training>(settings.training, trainingFlags);
     if (settings.journalBrowseExperiment) {

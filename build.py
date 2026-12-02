@@ -198,7 +198,12 @@ def main():
         ('stick-protection-without-menu', journal_only + 'SuppressJumpAndCrouchInMenus=1\n', True, 0),
         ('stick-protection-invalid', journal_only + 'SuppressJumpAndCrouchInMenus=yes\n', False, 0),
     ]
-    for label, text, loads, pools in LOADER_CASES + journal_cases:
+    book_cases = [
+        ('book-deferred-alone', journal_only + 'BookDeferredUnpause=1\n', True, 0),
+        ('book-deferred-enabled', journal_only.replace('BookMenu=0', 'BookMenu=1') + 'BookDeferredUnpause=1\n', True, 1),
+        ('book-deferred-invalid', journal_only + 'BookDeferredUnpause=yes\n', False, 0),
+    ]
+    for label, text, loads, pools in LOADER_CASES + journal_cases + book_cases:
         ini.write_text(text)
         result = json.loads(run(f'loader-{label}', output / 'config_loader_host.exe',
                                 'valid-config' if loads else 'bad-config', dll))

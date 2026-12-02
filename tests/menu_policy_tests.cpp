@@ -11,6 +11,15 @@ void check(bool condition, const char* description) {
 }
 
 int main() {
+    constexpr auto bookFlags = 0x1389u | onStackBit;
+    check(bookCanRelease(bookFlags, 1, true, true), "only ready Book owns last pause");
+    check(!bookCanRelease(bookFlags, 1, true, false), "allocated texture alone cannot release Book");
+    check(!bookCanRelease(bookFlags, 1, false, true), "missing texture cannot release Book");
+    check(!bookCanRelease(bookFlags & ~onStackBit, 1, true, true), "cached Book cannot release");
+    check(!bookCanRelease(bookFlags & ~pauseBit, 1, true, true), "already unpaused Book cannot release");
+    check(!bookCanRelease(bookFlags, 0, true, true), "missing native pause cannot release");
+    check(!bookCanRelease(bookFlags, 2, true, true), "paused parent cannot release");
+    check(!bookCanRelease(bookFlags | freezeBits, 1, true, true), "unrecognized Book freeze state cannot release");
     check(gameplayStickAction(false, false, true, 1.0f) == StickAction::forward, "stock gameplay jump");
     check(gameplayStickAction(false, false, false, -1.0f) == StickAction::forward, "stock gameplay crouch");
     check(gameplayStickAction(true, false, true, 1.0f) == StickAction::suppress, "menu jump blocks");

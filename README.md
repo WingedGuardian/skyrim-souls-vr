@@ -65,6 +65,7 @@ GiftMenu=1
 Pickpocket=1
 ; Development switches. Keep off outside a test until in-game acceptance is complete.
 BookMenu=0
+BookDeferredUnpause=0
 LockpickingMenu=0
 TrainingMenu=0
 FollowerGear=0
@@ -118,6 +119,14 @@ When Book is enabled with menu diagnostics, a verified native Book movie callbac
 milliseconds from the native paused insertion event to the first observed frame advance and page
 texture. A close line records whether either milestone was seen. These timings measure readiness
 while the stock pause is held. Visual rendering and the native pause release are separate checks.
+
+The experimental `BookDeferredUnpause=1` option requires `BookMenu=1` and defaults off.
+It keeps the book's native pause during opening and requests one normal Book Update from
+the verified movie callback. The verified UI message handler releases the pause only
+after the same book is on the stack with a page texture, completed native page setup, and
+the sole pause. If the stock setup or the runtime checks cannot complete, the Book stays
+paused. Timing logs are optional. Page appearance, animation, and the perceived pause
+still need a headset test.
 
 ## Building
 

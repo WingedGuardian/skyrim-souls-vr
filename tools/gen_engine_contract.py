@@ -42,7 +42,11 @@ TRACE_SLOTS = {
 MENU_TRACE_RANGES = {
     "bookTraceRanges": [(0x881A25, 30), (0x57C9B0, 31)],
     "lockpickingTraceRanges": [(0x8C3ED8, 35)],
-    "traceDispatchRanges": [(0xF1B1B1, 40)],
+    "traceDispatchRanges": [(0xF1AA12, 25), (0xF1AC52, 0xAE), (0xF1B1DA, 43), (0xF1CB10, 0xC3)],
+    # Book Update initializes missing textures and completes page setup before
+    # its normal update. The pause setter takes UI, an interned name, and pause.
+    "bookDeferredRanges": [(0x881612, 0x2f), (0x8819C0, 0x9F4), (0x882F80, 0x6D4), (0x883660, 0x399),
+                           (0xF1BF80, 0x14C)],
     "stickOwnershipRanges": [(0xF1AF3A, 80), (0xF1B06F, 29), (0xF1D000, 40)],
 }
 STOCK_ENGINE = '28fbe6abe4c221c6c9131737fbe8b86ea81638e69f62d9fdb9cbaa653186a0ab'
@@ -69,7 +73,8 @@ def contract(engine):
             mode_check + 7 + int.from_bytes(mode_bytes[2:6], 'little', signed=True) != mode_rva):
         raise SystemExit("Unexpected native ContainerMenu mode comparison")
     text = ["#pragma once", "#include <cstdint>", "#include <span>", "#include <array>", "namespace controllerMenus {",
-            "constexpr std::uintptr_t stockShowReturn=0xf1aeb7;",
+            "constexpr std::uintptr_t stockShowReturn=0xf1aeb7, stackedUpdateReturn=0xf1acbd, cachedUpdateReturn=0xf1acfb;",
+            "constexpr std::uintptr_t nativePauseSetter=0xf1bf80, nativeQueueAdd=0x175a10;",
             f"constexpr std::uintptr_t stockCloseCall={close_at}, stockCloseDispatch={close_dispatch};",
             "constexpr std::array<unsigned char,8> stockCloseWord{" + ",".join(map(str, close_bytes)) + "};",
             "struct Range { std::uintptr_t rva; std::span<const unsigned char> bytes; };"]
