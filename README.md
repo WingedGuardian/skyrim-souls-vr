@@ -81,9 +81,10 @@ For an older INI, `MagicUnpause` is used when `MagicMenu` is absent. An enabled 
 the new menus to unpaused. Set any of their switches to `0` for stock behavior. When both selector
 and Inventory are enabled, their handler installation remains paired. `ContainerMenu` covers ordinary
 looting and container theft. `Pickpocket` controls the separate pickpocket mode. `FollowerGear`
-covers native NPC gear exchange when the selected actor is verified as the player's teammate. Other
-NPC inventory opens and unrecognized modes keep stock behavior. The four development switches
-default to off when omitted from an older INI.
+currently identifies native NPC gear exchanges by the player's teammate flag. Quest scripts can
+also set this flag. Diplomatic Immunity sets it on the hidden gear recipient before forcing the
+actor's inventory open. Keep `FollowerGear=0` to preserve stock pausing in quest handovers while this distinction is
+under review. The four development menu switches default to off when omitted from an older INI.
 
 Auto-close applies to enabled Containers, Barter, Gift and Pickpocketing. It arms after the player
 comes within range of the current target. An opening with an unresolved or ambiguous target keeps
