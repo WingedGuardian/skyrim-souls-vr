@@ -1,4 +1,5 @@
 #include "menu_policy.hpp"
+#include "controller_focus.hpp"
 #include <cstdio>
 #include <initializer_list>
 #include <cstdlib>
@@ -20,19 +21,32 @@ int main() {
     check(!bookCanRelease(bookFlags, 0, true, true), "missing native pause cannot release");
     check(!bookCanRelease(bookFlags, 2, true, true), "paused parent cannot release");
     check(!bookCanRelease(bookFlags | freezeBits, 1, true, true), "unrecognized Book freeze state cannot release");
-    check(gameplayStickAction(false, false, true, 1.0f) == StickAction::forward, "stock gameplay jump");
-    check(gameplayStickAction(false, false, false, -1.0f) == StickAction::forward, "stock gameplay crouch");
-    check(gameplayStickAction(true, false, true, 1.0f) == StickAction::suppress, "menu jump blocks");
-    check(gameplayStickAction(true, false, false, -1.0f) == StickAction::suppress, "menu crouch blocks");
-    check(gameplayStickAction(true, false, true, -1.0f) == StickAction::forward, "jump leaves opposite direction alone");
-    check(gameplayStickAction(true, false, false, 1.0f) == StickAction::forward, "crouch leaves opposite direction alone");
-    check(gameplayStickAction(true, false, true, 0.85f) == StickAction::forward, "native jump boundary");
-    check(gameplayStickAction(true, false, false, -0.85f) == StickAction::forward, "native crouch boundary");
-    check(gameplayStickAction(false, true, true, 0.6f) == StickAction::suppress, "held stick blocked after close");
-    check(gameplayStickAction(false, true, false, -0.25f) == StickAction::suppress, "held at neutral boundary");
-    check(gameplayStickAction(true, true, true, 0.22f) == StickAction::rearm, "release forwarded while open");
-    check(gameplayStickAction(false, true, false, 0.0f) == StickAction::rearm, "release forwarded after close");
-    check(gameplayStickAction(true, true, true, NAN) == StickAction::forward, "invalid axis forwarded");
+    const auto acquired = updateMenuFocus(0, true);
+    const auto released = updateMenuFocus(acquired, false);
+    check(!menuOwnsBatch(0, 0), "world input belongs to gameplay");
+    check(menuOwnsBatch(acquired, released), "close belongs to the menu for the full batch");
+    check(menuOwnsBatch(0, released), "opening and closing in one batch still acquires focus");
+    check(!menuOwnsBatch(released, released), "fresh world batch has no menu owner");
+    check(updateMenuFocus(acquired, true) == acquired, "duplicate notification does not reacquire");
+    ControllerResume resume;
+    check(resume.button(false, 3, 0x800001u, true, false), "pre-menu gameplay bindings are stock");
+    check(resume.stick(false, 0, false), "pre-menu deflected axis reaches gameplay");
+    resume.enter(focusGeneration(acquired));
+    check(!resume.stick(false, 0, false), "pre-menu held axis remains blocked after close");
+    check(resume.stick(false, 1, false), "unrelated axis can move independently after close");
+    check(resume.stick(false, 0, true), "neutral rearms held axis");
+    check(resume.stick(false, 0, false), "rearmed axis resumes gameplay");
+    check(!resume.button(true, 3, 0x800001u, true, true), "menu suppresses a completely remapped button");
+    check(!resume.button(false, 3, 0x800001u, true, false), "repeat from menu is blocked");
+    check(!resume.button(false, 3, 0x800001u, false, false), "release from menu cannot trigger gameplay");
+    check(resume.button(false, 3, 0x800001u, true, true), "fresh press after close reaches gameplay");
+    check(!resume.button(false, 4, 0x800001u, true, false), "other hand must rearm independently");
+    check(resume.button(false, 3, 0x800001u, true, false), "a gameplay press can repeat");
+    check(resume.button(false, 3, 0x800001u, false, false), "a gameplay press can release");
+    check(!resume.button(false, 3, 0x800001u, true, false), "released binding stays disarmed");
+    check(!resume.stick(true, 2, false), "post-close deflection can be captured by another menu");
+    resume.disconnected(3);
+    check(resume.stick(false, 2, false), "disconnect clears stale axes");
 
     // Controller trace supplied these flags while on the native stack.
     for (const unsigned captured : {0xcc41u, 0x4a5c3u, 0x4a4cbu}) {

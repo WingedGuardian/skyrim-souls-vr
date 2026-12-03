@@ -106,13 +106,13 @@ The same DLL supports the ordinary menu options and the Journal diagnostics. Bot
 
 Leave `JournalBrowseExperiment=0` for a stock-input trace. Set it to `1` in a separate run of the same DLL to enable the guarded unpausing experiment. Both modes accept the normal Windows desktop (`Default`) and toolkit private test desktops. To isolate Journal, set the other menu switches to zero. The experiment requires an exact stock opening with no paused parent.
 
-`SuppressJumpAndCrouchInMenus=1` enables experimental VR stick protection. It affects only the
-qualified gameplay jump and crouch handlers while a Souls-unpaused menu owns controller input.
-Normal menu scrolling continues. A stick that triggered suppression must return to center before
-the same stick can trigger the gameplay action after closing the menu. The patch checks the native
-PlayerControls thumbstick dispatch and leaves both handler slots available to other mods.
-Unsuppressed events continue through the current handler. The controller-menus log reports
-whether the shared guard installed. This switch defaults off pending headset acceptance.
+`MenuControllerPriority=1` enables the experimental controller focus handoff. The focused
+interactive menu owns controller events for the entire native input batch, including the
+event that closes it. Keyboard and mouse events continue along their original routing.
+HUD overlays without menu context leave gameplay input alone. Gameplay resumes on fresh
+button presses and after held sticks return to neutral. The game retains its existing pause
+and scheduling behavior. The old `SuppressJumpAndCrouchInMenus` setting is accepted when
+`MenuControllerPriority` is omitted. This option defaults off pending headset acceptance.
 
 The headset browse experiment confirmed visible world motion. Face-button behavior, settings, MCM, and save/load/quit are unqualified, and Journal stays paused by default.
 

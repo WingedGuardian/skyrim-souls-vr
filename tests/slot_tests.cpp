@@ -151,85 +151,152 @@ void testHideDispatch() {
     expect(VirtualFree(memory, 0, MEM_RELEASE) != 0, "release fake UI address ranges");
 }
 
-RE::PlayerInputHandler* expectedStickHandler{};
-RE::ThumbstickEvent* expectedStickEvent{};
-RE::PlayerControlsData* expectedStickData{};
-unsigned stickCalls{};
+struct ControllerEventFixture {
+    std::uintptr_t vtable{};
+    std::uint32_t device{3}, type{static_cast<std::uint32_t>(RE::INPUT_EVENT_TYPE::kButton)};
+    InputEvent* next{};
+    std::uintptr_t userEvent{};
+    std::uint32_t code{0x800001}, pad{};
+    float x{}, y{}, value{1}, held{};
 
-void fakePlayerStick(RE::PlayerInputHandler* handler, RE::ThumbstickEvent* event, RE::PlayerControlsData* data) {
-    expect(handler == expectedStickHandler && event == expectedStickEvent && data == expectedStickData,
-           "relay preserves native thumbstick call arguments");
-    expect(GetLastError() == 879, "relay preserves last error before the current handler");
-    ++stickCalls;
+    InputEvent* event() noexcept { return reinterpret_cast<InputEvent*>(this); }
+};
+static_assert(offsetof(ControllerEventFixture, code) == 0x20);
+static_assert(offsetof(ControllerEventFixture, x) == 0x28);
+static_assert(offsetof(ControllerEventFixture, value) == 0x30);
+
+unsigned focusMenuCalls{}, focusGameplayCalls{}, focusMarks{}, focusReleases{};
+bool menuFirst{}, closeDuringDelivery{}, nativeAdmitsGameplay{true};
+void* fixtureControls{};
+InputEvent* fixtureEvent{};
+
+void fakeFocusedGameplay(void* controls, InputEvent* event) {
+    expect(controls == fixtureControls && event == fixtureEvent, "gameplay receives original engine arguments");
+    expect(GetLastError() == 810, "forwarding preserves input last error");
+    ++focusGameplayCalls;
+}
+void fakeMarkHeld(void* controls) {
+    expect(controls == fixtureControls, "native held marker receives current controls");
+    ++focusMarks;
+    SetLastError(811);
+}
+void fakeForceRelease(void* controls) {
+    expect(controls == fixtureControls && focusMarks == focusReleases + 1, "native held cleanup follows its mark");
+    ++focusReleases;
+}
+bool fakeInputAdmission(void* controls) {
+    expect(controls == fixtureControls && GetLastError() == 810, "stock admission keeps its control and error arguments");
+    return nativeAdmitsGameplay;
+}
+void fakeInputFanout(void* source, InputEvent* const* events) {
+    expect(source == fixtureControls && events && *events == fixtureEvent, "fanout keeps the shared event pointer");
+    auto menu = [] {
+        ++focusMenuCalls;
+        if (closeDuringDelivery)
+            controllerFocus.store(updateMenuFocus(controllerFocus.load(), false));
+    };
+    if (menuFirst) menu();
+    if (admitPlayerInput(fixtureControls) && *events) dispatchPlayerInput(fixtureControls, *events);
+    if (!menuFirst) menu();
+    SetLastError(812);
 }
 
-void testPlayerStickDispatch() {
-    auto* code = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-    expect(code != nullptr, "allocate executable PlayerControls relay fixture");
-    constexpr unsigned char entry[] = {
-        0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xf1, // establish stock RSI and Win64 shadow space
-        0x48, 0x8b, 0x01, 0xe8, 48, 0, 0, 0,            // load vtable to RAX and call the relay
-        0x48, 0x83, 0xc4, 0x20, 0x5e, 0xc3
+void testControllerFocusDispatch() {
+    const auto oldImage = image;
+    auto* memory = static_cast<unsigned char*>(VirtualAlloc(nullptr, inputBatchDispatch + 4096,
+        MEM_RESERVE, PAGE_NOACCESS));
+    expect(memory != nullptr, "reserve address space for the four stock input routines");
+    image = reinterpret_cast<std::uintptr_t>(memory);
+    const std::pair<std::uintptr_t, std::uintptr_t> stubs[]{
+        {inputBatchDispatch, reinterpret_cast<std::uintptr_t>(&fakeInputFanout)},
+        {playerInputAdmission, reinterpret_cast<std::uintptr_t>(&fakeInputAdmission)},
+        {playerInputDispatch, reinterpret_cast<std::uintptr_t>(&fakeFocusedGameplay)},
+        {markHeldControls, reinterpret_cast<std::uintptr_t>(&fakeMarkHeld)},
+        {releaseHeldControls, reinterpret_cast<std::uintptr_t>(&fakeForceRelease)},
     };
-    std::memcpy(code, entry, sizeof(entry));
-    const auto relay = makePlayerStickRelay();
-    std::memcpy(code + 64, relay.data(), relay.size());
-    DWORD prior{};
-    expect(VirtualProtect(code, 4096, PAGE_EXECUTE_READ, &prior) != 0, "protect executable stick relay fixture");
-    expect(FlushInstructionCache(GetCurrentProcess(), code, 4096) != 0, "flush stick relay fixture");
+    for (const auto& [rva, target] : stubs) {
+        const auto page = rva & ~std::uintptr_t{4095};
+        expect(VirtualAlloc(memory + page, 4096, MEM_COMMIT, PAGE_READWRITE) != nullptr,
+               "commit stock input stub page");
+        constexpr unsigned char indirectJump[]{0xff, 0x25, 0, 0, 0, 0};
+        std::memcpy(memory + rva, indirectJump, sizeof(indirectJump));
+        std::memcpy(memory + rva + sizeof(indirectJump), &target, sizeof(target));
+    }
+    for (const auto& [rva, target] : stubs) {
+        DWORD prior{};
+        expect(VirtualProtect(memory + (rva & ~std::uintptr_t{4095}), 4096, PAGE_EXECUTE_READ, &prior) != 0,
+               "protect executable stock input stub");
+        expect(FlushInstructionCache(GetCurrentProcess(), memory + rva, 14) != 0, "flush stock input stub");
+    }
 
-    const auto execute = reinterpret_cast<PlayerStick>(code);
-    const PlayerStick table[5]{nullptr, nullptr, nullptr, nullptr, &fakePlayerStick};
-    const PlayerStick* object = table;
-    expectedStickHandler = reinterpret_cast<RE::PlayerInputHandler*>(&object);
-    // The relay reads only these fields. It never constructs a native event,
-    // invokes an event virtual, or accesses the engine's fixed-string pool.
-    struct alignas(RE::ThumbstickEvent) StickEventFixture {
-        std::uintptr_t vtable{};
-        std::uint32_t device{RE::INPUT_DEVICE::kVivePrimary};
-        std::uint32_t eventType{static_cast<std::uint32_t>(RE::INPUT_EVENT_TYPE::kThumbstick)};
-        std::uintptr_t next{}, userEvent{};
-        std::uint32_t idCode{RE::ThumbstickEvent::InputTypes::kRightThumbstick}, pad{};
-        float xValue{}, yValue{};
-    } event;
-    static_assert(sizeof(StickEventFixture) == sizeof(RE::ThumbstickEvent));
-    static_assert(offsetof(StickEventFixture, device) == offsetof(RE::ThumbstickEvent, device));
-    static_assert(offsetof(StickEventFixture, idCode) == offsetof(RE::ThumbstickEvent, idCode));
-    static_assert(offsetof(StickEventFixture, yValue) == offsetof(RE::ThumbstickEvent, yValue));
-    expectedStickEvent = reinterpret_cast<RE::ThumbstickEvent*>(&event);
-    alignas(void*) std::byte dataStorage[16]{};
-    expectedStickData = reinterpret_cast<RE::PlayerControlsData*>(dataStorage);
-
-    auto pulse = [&](float y, unsigned calls, const char* label) {
-        event.yValue = y;
-        SetLastError(879);
-        execute(expectedStickHandler, expectedStickEvent, expectedStickData);
-        expect(stickCalls == calls && GetLastError() == 879, label);
-    };
+    ControllerEventFixture button;
+    ControllerEventFixture axis;
+    axis.type = static_cast<std::uint32_t>(RE::INPUT_EVENT_TYPE::kThumbstick);
+    axis.code = RE::ThumbstickEvent::InputTypes::kRightThumbstick;
+    axis.x = 1;
+    std::array<unsigned char, 0xa8> controls{};
+    fixtureControls = controls.data();
     active.store(true);
-    stickTraceMenus.protectJump.store(true);
-    stickTraceMenus.protectSneak.store(true);
-    stickTraceMenus.ownsGameplayInput.store(true);
+    controllerPriorityInstalled.store(true);
+    auto deliver = [&](ControllerEventFixture& payload, unsigned calls, const char* reason) {
+        fixtureEvent = payload.event();
+        SetLastError(810);
+        sendInputBatch(fixtureControls, &fixtureEvent);
+        expect(focusGameplayCalls == calls && GetLastError() == 812 && currentInputBatch == nullptr, reason);
+    };
+    unsigned calls{};
+    for (bool first : {true, false}) {
+        menuFirst = first;
+        controllerFocus.store(updateMenuFocus(controllerFocus.load(), true));
+        closeDuringDelivery = true;
+        deliver(button, calls, "remapped close stays menu-owned in either listener order");
+        expect(!hasMenuFocus(controllerFocus.load()), "the movie received its close command");
+        closeDuringDelivery = false;
+        button.held = 1;
+        deliver(button, calls, "menu button repeat cannot leak into gameplay");
+        button.value = 0;
+        deliver(button, calls, "release of an undelivered press stays out of gameplay");
+        button.value = 1;
+        button.held = 0;
+        deliver(button, ++calls, "fresh press restores the original gameplay binding");
+    }
 
-    const auto tableAddress = reinterpret_cast<std::uintptr_t>(table);
-    image = tableAddress - (sneakThumbstickSlot - 0x20);
-    pulse(-1.0f, 0, "menu crouch is blocked before a foreign Sneak handler runs");
-    stickTraceMenus.ownsGameplayInput.store(false);
-    pulse(-1.0f, 0, "held crouch does not leak after menu close");
-    pulse(0.0f, 1, "neutral is delivered to the current Sneak handler");
-    pulse(-1.0f, 2, "gameplay crouch is restored after neutral");
-    stickTraceMenus.ownsGameplayInput.store(true);
-    image = tableAddress - (jumpThumbstickSlot - 0x20);
-    pulse(0.6f, 3, "non-triggering Jump direction remains forwarded");
-    pulse(1.0f, 3, "menu jump is blocked before a foreign Jump handler runs");
-    image = 0;
-    pulse(1.0f, 4, "other player handlers always keep their current callback");
+    controllerFocus.store(updateMenuFocus(controllerFocus.load(), true));
+    nativeAdmitsGameplay = false;
+    deliver(axis, calls, "a stock-paused receive still records the menu axis");
+    nativeAdmitsGameplay = true;
+    controllerFocus.store(updateMenuFocus(controllerFocus.load(), false));
+    deliver(axis, calls, "held horizontal axis remains suppressed after menu closure");
+    axis.x = 0;
+    deliver(axis, ++calls, "neutral forwards once and restores this axis");
+    axis.y = -1;
+    deliver(axis, ++calls, "independent movement resumes after neutral");
+    expect(focusMarks == 3 && focusReleases == 3 && focusMenuCalls == 12,
+           "one native held release per takeover and full menu delivery");
 
+    controllerFocus.store(updateMenuFocus(controllerFocus.load(), true));
+    controls[0xa0] = 1;
+    deliver(button, calls, "ownership blocks input during a reentrant native dispatch");
+    expect(focusMarks == 3, "held cleanup waits for the native handler iteration to finish");
+    controls[0xa0] = 0;
+    deliver(button, calls, "menu still owns input when deferred held cleanup runs");
+    expect(focusMarks == 4 && focusReleases == 4, "held cleanup completes at the next idle dispatch");
+
+    controllerFocus.store(updateMenuFocus(controllerFocus.load(), false));
+    controllerFocus.store(updateMenuFocus(controllerFocus.load(), true));
+    fixtureEvent = nullptr;
+    SetLastError(810);
+    sendInputBatch(fixtureControls, &fixtureEvent);
+    expect(focusMarks == 5 && focusReleases == 5 && focusGameplayCalls == calls,
+           "held cleanup runs when the newly focused menu has no new input events");
+
+    controllerPriorityInstalled.store(false);
+    controllerFocus.store(0);
+    releasedFocusGeneration = 0;
+    controllerResume = {};
     active.store(false);
-    stickTraceMenus.protectJump.store(false);
-    stickTraceMenus.protectSneak.store(false);
-    stickTraceMenus.ownsGameplayInput.store(false);
-    expect(VirtualFree(code, 0, MEM_RELEASE) != 0, "release stick relay fixture");
+    expect(VirtualFree(memory, 0, MEM_RELEASE) != 0, "release stock input fixtures");
+    image = oldImage;
 }
 
 void testSlots() {
@@ -319,7 +386,7 @@ void testSlots() {
     expect(VirtualFree(memory, 0, MEM_RELEASE) != 0, "release fixture data");
     testCloseCall();
     testHideDispatch();
-    testPlayerStickDispatch();
+    testControllerFocusDispatch();
     std::printf("%u Windows slot, close dispatch and forwarding checks passed\n", tests);
 }
 }

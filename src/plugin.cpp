@@ -88,7 +88,7 @@ Why config(){
             result = !std::strcmp(value, "1");
             return true;
         };
-        bool enabled{}, legacyMagic{};
+        bool enabled{}, legacyMagic{}, legacyStickGuard{};
         if (!readSwitch("ControllerMenus", false, enabled) ||
             !readSwitch("MagicUnpause", false, legacyMagic) ||
             !readSwitch("TweenMenu", true, menus.selector) ||
@@ -107,7 +107,8 @@ Why config(){
             !readSwitch("JournalBrowseExperiment", false, menus.journalBrowseExperiment) ||
             !readSwitch("JournalInputTrace", false, menus.journalInputTrace) ||
             !readSwitch("MenuDiagnostics", false, menus.menuDiagnostics) ||
-            !readSwitch("SuppressJumpAndCrouchInMenus", false, menus.suppressJumpAndCrouch) ||
+            !readSwitch("SuppressJumpAndCrouchInMenus", false, legacyStickGuard) ||
+            !readSwitch("MenuControllerPriority", legacyStickGuard, menus.menuControllerPriority) ||
             !readSwitch("SkyUIControllerGate", true, skyuiControllerGate) ||
             !readSwitch("ChainForeignHandlers", true, chainForeignHandlers))
             return Why::configValue;
@@ -152,7 +153,7 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Load(const SKSE::LoadInterface*
         const auto object=api->QueryInterface<SKSE::ObjectInterface>(SKSE::LoadInterface::kObject);
         const auto* objects=reinterpret_cast<const SKSE::Impl::SKSEObjectInterface*>(object);
         if(objects && (!objects->GetDelayFunctorManager || !objects->GetObjectRegistry || !objects->GetPersistentObjectStorage))return refuse(Why::interfacePointer);
-        SKSE::Init(api,{.log=false,.trampoline=observeNormalPhase || menus.any(),.trampolineSize=128});
+        SKSE::Init(api,{.log=false,.trampoline=observeNormalPhase || menus.any(),.trampolineSize=menus.menuControllerPriority ? 160u : 128u});
         if(SKSE::GetMessagingInterface()!=messaging)return refuse(Why::messaging);
         soulsInventory::native::configure(observeNormalPhase);
         soulsInventory::native::configureInventory(inventoryUnpause);

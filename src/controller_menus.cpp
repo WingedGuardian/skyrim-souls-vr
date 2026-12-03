@@ -20,6 +20,7 @@
 #include <limits>
 #include <cstdio>
 #include "menu_policy.hpp"
+#include "controller_focus.hpp"
 #include "engine_contract.hpp"
 
 namespace controllerMenus {
@@ -701,6 +702,9 @@ bool observeLockInput(RE::MenuEventHandler* handler, RE::ThumbstickEvent* event)
     return result;
 }
 
+std::atomic<bool> controllerPriorityInstalled{};
+std::atomic<std::uint64_t> controllerFocus{};
+
 class StickTraceMenus final : public RE::BSTEventSink<RE::MenuOpenCloseEvent> {
 public:
     RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* event, EventSource* source) override {
@@ -721,13 +725,16 @@ public:
     }
 
     void refreshControllerInput(EventSource* source) noexcept {
-        if (protectJump.load(std::memory_order_relaxed) || protectSneak.load(std::memory_order_relaxed))
-            ownsGameplayInput.store(source && ownsControllerInput(source), std::memory_order_release);
+        if (!controllerPriorityInstalled.load(std::memory_order_acquire) ||
+            !active.load(std::memory_order_acquire) || source != static_cast<EventSource*>(registeredUi)) return;
+        const auto* ui = lockedUi(GetCurrentThreadId());
+        if (ui && ui == registeredUi)
+            controllerFocus.store(updateMenuFocus(controllerFocus.load(std::memory_order_relaxed),
+                                                 ownsControllerInput(*ui)), std::memory_order_release);
     }
 
     std::atomic<unsigned> open{};
-    std::atomic<bool> ownsGameplayInput{};
-    std::atomic<bool> trace{}, protectJump{}, protectSneak{};
+    std::atomic<bool> trace{};
 
 private:
     static void markBookPauseStart(EventSource* source) noexcept {
@@ -746,22 +753,18 @@ private:
         }
     }
 
-    static bool ownsControllerInput(EventSource* source) noexcept {
-        if (!active.load(std::memory_order_acquire) || source != static_cast<EventSource*>(registeredUi))
-            return false;
-        const auto* ui = lockedUi(GetCurrentThreadId());
-        if (!ui || ui != registeredUi || ui->numPausesGame) return false;
+    static bool ownsControllerInput(const RE::UI& ui) noexcept {
         // The verified stock insertion orders the stack by depth, with the
         // winning menu at the back. HUD-style overlays can leave context alone.
-        for (auto index = ui->menuStack.size(); index;) {
-            const auto* menu = ui->menuStack[--index].get();
+        for (auto index = ui.menuStack.size(); index;) {
+            const auto* menu = ui.menuStack[--index].get();
             if (!menu || !menu->menuFlags.all(RE::IMenu::Flag::kOnStack)) continue;
             const auto identity = reinterpret_cast<std::uintptr_t>(menu);
             if (std::any_of(targets.begin(), targets.end(), [identity](const Target* target) {
                     return target->openedIdentity == identity;
                 }))
                 return true;
-            if (menu->UsesMenuContext()) return false;
+            if (menu->UsesMenuContext()) return true;
         }
         return false;
     }
@@ -772,80 +775,152 @@ using PlayerStick = void (*)(RE::PlayerInputHandler*, RE::ThumbstickEvent*, RE::
 template<bool Jump>
 TraceCadence playerStickSamples{};
 template<bool Jump>
-std::array<std::atomic<bool>, 12> waitForNeutral{};
-
-template<bool Jump>
-bool suppressPlayerStick(const RE::ThumbstickEvent& event) noexcept {
-    const auto device = static_cast<unsigned>(event.GetDevice());
-    const auto id = event.GetIDCode();
-    if (device < 3 || device > 8 || (id != 0x0b && id != 0x0c)) return false;
-    auto& waiting = waitForNeutral<Jump>[(device - 3) * 2 + (id - 0x0b)];
-    const bool owns = stickTraceMenus.ownsGameplayInput.load(std::memory_order_acquire);
-    const auto action = gameplayStickAction(owns, waiting.load(std::memory_order_relaxed), Jump, event.yValue);
-    if (action != StickAction::forward)
-        waiting.store(action == StickAction::suppress, std::memory_order_relaxed);
-    return action == StickAction::suppress;
-}
-
-template<bool Jump>
-void handlePlayerStick(PlayerStick original, RE::PlayerInputHandler* handler,
-                       RE::ThumbstickEvent* event, RE::PlayerControlsData* data) {
+void observePlayerStick(RE::PlayerInputHandler* handler, RE::ThumbstickEvent* event, RE::PlayerControlsData* data) {
+    constexpr auto code = Jump ? jumpThumbstickCode : sneakThumbstickCode;
+    const auto original = reinterpret_cast<PlayerStick>(image + code.rva);
     const auto incoming = GetLastError();
-    const bool protect = active.load(std::memory_order_acquire) &&
-        (Jump ? stickTraceMenus.protectJump : stickTraceMenus.protectSneak).load(std::memory_order_acquire);
-    const bool suppressed = protect && event && suppressPlayerStick<Jump>(*event);
     const auto menus = stickTraceMenus.open.load(std::memory_order_relaxed);
     const auto tick = GetTickCount64();
     if (!stickTraceMenus.trace.load(std::memory_order_relaxed) ||
         !menus || !event || !playerStickSamples<Jump>.take(tick, 125)) {
         SetLastError(incoming);
-        if (!suppressed) original(handler, event, data);
-        return;
+        return original(handler, event, data);
     }
-    const auto device = static_cast<unsigned>(event->GetDevice());
-    const auto x = event->xValue;
-    const auto y = event->yValue;
-    // Both native handlers use this byte to remember stick activation until neutral.
     const auto before = traceRead<unsigned char>(handler, 0x11);
     SetLastError(incoming);
-    if (!suppressed) original(handler, event, data);
+    original(handler, event, data);
     const auto outgoing = GetLastError();
     const auto after = traceRead<unsigned char>(handler, 0x11);
     char line[160]{};
-    std::snprintf(line, sizeof(line), "%s stick tick=%llu menus=%u device=%u x=%+.3f y=%+.3f latch=%u->%u blocked=%u\n",
-                  Jump ? "Jump" : "Sneak", tick, menus, device, x, y, unsigned(before), unsigned(after), unsigned(suppressed));
+    std::snprintf(line, sizeof(line), "%s stick tick=%llu menus=%u device=%u x=%+.3f y=%+.3f latch=%u->%u blocked=0\n",
+                  Jump ? "Jump" : "Sneak", tick, menus, static_cast<unsigned>(event->GetDevice()),
+                  event->xValue, event->yValue, unsigned(before), unsigned(after));
     record(line);
     SetLastError(outgoing);
 }
 
-template<bool Jump>
-void observePlayerStick(RE::PlayerInputHandler* handler, RE::ThumbstickEvent* event, RE::PlayerControlsData* data) {
-    constexpr auto code = Jump ? jumpThumbstickCode : sneakThumbstickCode;
-    handlePlayerStick<Jump>(reinterpret_cast<PlayerStick>(image + code.rva), handler, event, data);
+using InputEvent = RE::InputEvent;
+using InputBatchDispatch = void (*)(void*, InputEvent* const*);
+using PlayerInputDispatch = void (*)(void*, InputEvent*);
+
+struct InputBatch;
+constinit thread_local const InputBatch* currentInputBatch{};
+constinit thread_local ControllerResume controllerResume{};
+constinit thread_local std::uint64_t releasedFocusGeneration{};
+
+struct InputBatch {
+    std::uint64_t focusAtEntry;
+    const InputBatch* previous;
+
+    explicit InputBatch(std::uint64_t focus) noexcept : focusAtEntry(focus), previous(currentInputBatch) {
+        currentInputBatch = this;
+    }
+    ~InputBatch() { currentInputBatch = previous; }
+
+    bool owns(std::uint64_t focus) const noexcept {
+        for (auto* batch = this; batch; batch = batch->previous)
+            if (menuOwnsBatch(batch->focusAtEntry, focus)) return true;
+        return false;
+    }
+};
+
+bool controllerDevice(unsigned device) noexcept {
+    return device >= ControllerResume::firstDevice && device <= ControllerResume::lastDevice;
 }
 
-void dispatchPlayerStick(RE::PlayerInputHandler* handler, RE::ThumbstickEvent* event,
-                         RE::PlayerControlsData* data, PlayerStick original) {
-    constexpr std::uintptr_t thumbstickOffset = 4 * sizeof(void*);
-    const auto table = traceRead<std::uintptr_t>(handler, 0);
-    if (table == image + jumpThumbstickSlot - thumbstickOffset)
-        return handlePlayerStick<true>(original, handler, event, data);
-    if (table == image + sneakThumbstickSlot - thumbstickOffset)
-        return handlePlayerStick<false>(original, handler, event, data);
-    original(handler, event, data);
+bool controllerInputAllowed(ControllerResume& resume, const InputEvent& event, bool focused) noexcept {
+    using Type = RE::INPUT_EVENT_TYPE;
+    const auto device = static_cast<unsigned>(event.GetDevice());
+    if (!controllerDevice(device)) return true;
+    switch (event.GetEventType()) {
+    case Type::kButton: {
+        // The VR button extends IDEvent with its wand field before the values.
+        const auto button = traceRead<std::uint32_t>(&event, 0x20);
+        const auto value = traceRead<float>(&event, 0x30);
+        const auto held = traceRead<float>(&event, 0x34);
+        return resume.button(focused, device, button, value > 0, held == 0);
+    }
+    case Type::kThumbstick: {
+        const auto& stick = static_cast<const RE::ThumbstickEvent&>(event);
+        const auto id = stick.GetIDCode();
+        if (id != RE::ThumbstickEvent::InputTypes::kLeftThumbstick &&
+            id != RE::ThumbstickEvent::InputTypes::kRightThumbstick) return !focused;
+        const auto axis = (device - ControllerResume::firstDevice) * 2 +
+                          (id - RE::ThumbstickEvent::InputTypes::kLeftThumbstick);
+        const bool neutral = std::abs(stick.xValue) < 0.15f && std::abs(stick.yValue) < 0.15f;
+        return resume.stick(focused, axis, neutral);
+    }
+    case Type::kVrTouchpadPosition:
+    case Type::kVrTouchpadSwipe:
+        return !focused;
+    case Type::kDeviceConnect:
+        resume.disconnected(device);
+        return true;
+    default:
+        return !focused;
+    }
 }
 
-using PlayerStickRelay = std::array<unsigned char, 21>;
+bool priorityActive() noexcept {
+    return controllerPriorityInstalled.load(std::memory_order_acquire) && active.load(std::memory_order_acquire);
+}
 
-PlayerStickRelay makePlayerStickRelay() noexcept {
-    PlayerStickRelay relay{
-        0x48, 0x8b, 0xce,                     // mov rcx,rsi (handler)
-        0x4c, 0x8b, 0x48, 0x20,               // mov r9,[rax+20h] (current virtual target)
-        0xff, 0x25, 0, 0, 0, 0               // jmp qword ptr [rip]
-    };
-    const auto destination = reinterpret_cast<std::uintptr_t>(&dispatchPlayerStick);
-    std::memcpy(relay.data() + 13, &destination, sizeof(destination));
-    return relay;
+void sendInputBatch(void* source, InputEvent* const* events) {
+    const auto original = reinterpret_cast<InputBatchDispatch>(image + inputBatchDispatch);
+    if (!priorityActive()) return original(source, events);
+    const auto incoming = GetLastError();
+    const InputBatch batch(controllerFocus.load(std::memory_order_acquire));
+    SetLastError(incoming);
+    original(source, events);
+    const auto outgoing = GetLastError();
+    const auto focus = controllerFocus.load(std::memory_order_acquire);
+    if (events && batch.owns(focus)) {
+        // The stock poller clears its queue only after this call. Record axes
+        // even on a batch for which stock PlayerControls was already paused.
+        controllerResume.enter(focusGeneration(focus));
+        for (const auto* event = *events; event; event = event->next) {
+            if (event->GetEventType() == RE::INPUT_EVENT_TYPE::kThumbstick ||
+                event->GetEventType() == RE::INPUT_EVENT_TYPE::kDeviceConnect)
+                controllerInputAllowed(controllerResume, *event, true);
+        }
+    }
+    SetLastError(outgoing);
+}
+
+void releaseControlsForFocus(void* controls, std::uint64_t focus) {
+    const auto generation = focusGeneration(focus);
+    if (generation == releasedFocusGeneration || traceRead<unsigned char>(controls, 0xa0)) return;
+    releasedFocusGeneration = generation;
+    // Use Skyrim's held-state mark and ForceRelease from its PlayerControls
+    // input phase. No UI pause or synthetic menu event is needed.
+    using ReleaseControls = void (*)(void*);
+    reinterpret_cast<ReleaseControls>(image + markHeldControls)(controls);
+    reinterpret_cast<ReleaseControls>(image + releaseHeldControls)(controls);
+}
+
+bool admitPlayerInput(void* controls) {
+    using Admission = bool (*)(void*);
+    if (priorityActive()) {
+        const auto incoming = GetLastError();
+        // Admission is reached even when this input batch contains no events.
+        releaseControlsForFocus(controls, controllerFocus.load(std::memory_order_acquire));
+        SetLastError(incoming);
+    }
+    return reinterpret_cast<Admission>(image + playerInputAdmission)(controls);
+}
+
+void dispatchPlayerInput(void* controls, InputEvent* event) {
+    const auto original = reinterpret_cast<PlayerInputDispatch>(image + playerInputDispatch);
+    if (!priorityActive() || !event) return original(controls, event);
+    const auto incoming = GetLastError();
+    // Focus may have changed since stock processed the first event.
+    releaseControlsForFocus(controls, controllerFocus.load(std::memory_order_acquire));
+    const auto focus = controllerFocus.load(std::memory_order_acquire);
+    controllerResume.enter(focusGeneration(focus));
+    const bool focused = currentInputBatch ? currentInputBatch->owns(focus) : hasMenuFocus(focus);
+    const bool forward = controllerInputAllowed(controllerResume, *event, focused);
+    SetLastError(incoming);
+    if (forward) original(controls, event);
 }
 
 bool matchesTraceRanges(std::span<const Range> ranges) noexcept {
@@ -854,30 +929,71 @@ bool matchesTraceRanges(std::span<const Range> ranges) noexcept {
     });
 }
 
-bool installPlayerStickGuard() noexcept {
-    if (!matchesTraceRanges(playerStickDispatchRanges)) return false;
+using InputWord = std::array<unsigned char, 8>;
+
+template<std::size_t N, class Fn>
+bool prepareInputCall(InputWord& word, std::uintptr_t site, std::size_t callOffset,
+                      const std::array<unsigned char, N>& prefix, Fn destination) {
     auto& trampoline = SKSE::GetTrampoline();
-    if (trampoline.free_size() < sizeof(PlayerStickRelay)) return false;
+    using Relay = std::array<unsigned char, N + 14>;
+    if (trampoline.free_size() < sizeof(Relay)) return false;
+    auto* relay = trampoline.allocate<Relay>();
+    const auto distance = reinterpret_cast<std::intptr_t>(relay) -
+        static_cast<std::intptr_t>(site + callOffset + 5);
+    if (distance < std::numeric_limits<std::int32_t>::min() ||
+        distance > std::numeric_limits<std::int32_t>::max()) return false;
+    std::copy(prefix.begin(), prefix.end(), relay->begin());
+    const unsigned char jump[]{0xff, 0x25, 0, 0, 0, 0};
+    std::memcpy(relay->data() + N, jump, sizeof(jump));
+    const auto target = reinterpret_cast<std::uintptr_t>(destination);
+    std::memcpy(relay->data() + N + sizeof(jump), &target, sizeof(target));
+    if (!FlushInstructionCache(GetCurrentProcess(), relay, sizeof(Relay))) return false;
+    const auto relative = static_cast<std::int32_t>(distance);
+    word[callOffset] = 0xe8;
+    std::memcpy(word.data() + callOffset + 1, &relative, sizeof(relative));
+    return true;
+}
+
+bool installControllerPriority() noexcept {
+    if (!matchesTraceRanges(controllerFocusRanges)) return false;
     try {
-        auto* relay = trampoline.allocate<PlayerStickRelay>();
-        const auto site = image + playerStickWord;
-        const auto displacement = reinterpret_cast<std::intptr_t>(relay) - static_cast<std::intptr_t>(site + 7);
-        if (displacement < std::numeric_limits<std::int32_t>::min() ||
-            displacement > std::numeric_limits<std::int32_t>::max()) return false;
-        *relay = makePlayerStickRelay();
-        if (!FlushInstructionCache(GetCurrentProcess(), relay, sizeof(PlayerStickRelay))) return false;
-        auto patch = stockPlayerStickWord;
-        // Keep the prior instruction tail and jump opcode. Relocate mov rcx,rsi
-        // into the relay so the CALL can occupy the original six-byte pair.
-        patch[1] = 0x90;
-        patch[2] = 0xe8;
-        const auto relative = static_cast<std::int32_t>(displacement);
-        std::memcpy(patch.data() + 3, &relative, sizeof(relative));
-        return exchangeCloseCall(reinterpret_cast<void*>(site), std::bit_cast<std::uint64_t>(stockPlayerStickWord),
-                                 std::bit_cast<std::uint64_t>(patch));
-    } catch (...) {
-        return false;
-    }
+        const auto batchSite = image + inputBatchWord;
+        const auto admissionSite = image + playerAdmissionWord;
+        const auto playerSite = image + playerInputWord;
+        auto batch = stockInputBatchWord;
+        auto admission = stockPlayerAdmissionWord;
+        auto player = stockPlayerInputWord;
+        // The gameplay pair of MOVs is relocated into the relay. After CALL,
+        // skip the four remaining bytes of the old dispatch to native +0x0B.
+        player[5] = 0xeb;
+        player[6] = 4;
+        constexpr std::array<unsigned char, 6> playerArguments{0x48, 0x8b, 0xd3, 0x48, 0x8b, 0xcf};
+        constexpr std::array<unsigned char, 0> unchangedArguments{};
+        if (!prepareInputCall(batch, batchSite, 1, unchangedArguments, &sendInputBatch) ||
+            !prepareInputCall(admission, admissionSite, 0, unchangedArguments, &admitPlayerInput) ||
+            !prepareInputCall(player, playerSite, 0, playerArguments, &dispatchPlayerInput)) return false;
+        struct Patch {
+            std::uintptr_t site;
+            std::uint64_t stock, replacement;
+        };
+        const Patch patches[]{
+            {batchSite, std::bit_cast<std::uint64_t>(stockInputBatchWord), std::bit_cast<std::uint64_t>(batch)},
+            {admissionSite, std::bit_cast<std::uint64_t>(stockPlayerAdmissionWord), std::bit_cast<std::uint64_t>(admission)},
+            {playerSite, std::bit_cast<std::uint64_t>(stockPlayerInputWord), std::bit_cast<std::uint64_t>(player)}
+        };
+        for (std::size_t i = 0; i < std::size(patches); ++i) {
+            const auto& patch = patches[i];
+            if (exchangeCloseCall(reinterpret_cast<void*>(patch.site), patch.stock, patch.replacement)) continue;
+            // A partial publication is transparent until all sites are armed.
+            while (i) {
+                const auto& applied = patches[--i];
+                exchangeCloseCall(reinterpret_cast<void*>(applied.site), applied.replacement, applied.stock);
+            }
+            return false;
+        }
+        return true;
+    } catch (...) {}
+    return false;
 }
 
 bool bindOriginal(Target& target, bool chainForeign) noexcept {
@@ -1333,31 +1449,21 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
     } else if (settings.menuDiagnostics) {
         record("Menu diagnostics refused on this desktop\n");
     }
-    const bool protect = settings.suppressJumpAndCrouch && settings.any() && matchesTraceRanges(stickOwnershipRanges);
-    if (settings.suppressJumpAndCrouch && settings.any() && !protect)
-        record("Stick protection refused: native menu event ownership differs\n");
-    bool menuSinkInstalled = false;
-    if (protect || diagnose) {
-        const bool guarded = protect && installPlayerStickGuard();
-        // Observation-only mode also works with all menu options disabled,
-        // when the plugin has no trampoline. Never layer a trace over the guard.
-        const bool observeJump = !protect && diagnose &&
-            publishTrace(jumpThumbstickSlot, jumpThumbstickCode, &observePlayerStick<true>);
-        const bool observeSneak = !protect && diagnose &&
-            publishTrace(sneakThumbstickSlot, sneakThumbstickCode, &observePlayerStick<false>);
-        if (guarded || observeJump || observeSneak) {
-            registeredUi->AddEventSink(&stickTraceMenus);
-            menuSinkInstalled = true;
-            stickTraceMenus.trace.store(diagnose, std::memory_order_relaxed);
-            stickTraceMenus.protectJump.store(guarded, std::memory_order_release);
-            stickTraceMenus.protectSneak.store(guarded, std::memory_order_release);
-        }
-        if (protect)
-            record(guarded ? "Jump and Sneak protected through native PlayerControls dispatch\n"
-                           : "Stick protection refused: native PlayerControls dispatch differs or could not publish\n");
-        if (observeJump) record("Jump observation installed\n");
-        if (observeSneak) record("Sneak observation installed\n");
+    const bool wantsPriority = settings.menuControllerPriority && settings.any();
+    const bool priority = wantsPriority && matchesTraceRanges(stickOwnershipRanges) && installControllerPriority();
+    const bool observeJump = diagnose && publishTrace(jumpThumbstickSlot, jumpThumbstickCode, &observePlayerStick<true>);
+    const bool observeSneak = diagnose && publishTrace(sneakThumbstickSlot, sneakThumbstickCode, &observePlayerStick<false>);
+    const bool menuSinkInstalled = priority || observeJump || observeSneak;
+    if (menuSinkInstalled) {
+        registeredUi->AddEventSink(&stickTraceMenus);
+        stickTraceMenus.trace.store(diagnose, std::memory_order_relaxed);
+        controllerPriorityInstalled.store(priority, std::memory_order_release);
     }
+    if (wantsPriority)
+        record(priority ? "Focused menu controller priority installed\n"
+                        : "Controller priority refused: native ownership or input dispatch differs\n");
+    if (observeJump) record("Jump observation installed\n");
+    if (observeSneak) record("Sneak observation installed\n");
     if (!settings.any()) return;
     try {
         if (!prepareCloseCall() ||

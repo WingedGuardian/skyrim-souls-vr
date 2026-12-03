@@ -194,9 +194,10 @@ def main():
         ('menu-trace-stock', journal_only + 'MenuDiagnostics=1\nJournalInputTrace=1\n', True, 0),
         ('menu-trace-master-disabled', '[General]\nControllerMenus=0\nMenuDiagnostics=1\n', True, 0),
         ('menu-trace-invalid', journal_only + 'MenuDiagnostics=yes\n', False, 0),
-        ('stick-protection-on', '[General]\nControllerMenus=1\nSuppressJumpAndCrouchInMenus=1\n', True, 1),
-        ('stick-protection-without-menu', journal_only + 'SuppressJumpAndCrouchInMenus=1\n', True, 0),
-        ('stick-protection-invalid', journal_only + 'SuppressJumpAndCrouchInMenus=yes\n', False, 0),
+        ('controller-priority-on', '[General]\nControllerMenus=1\nMenuControllerPriority=1\n', True, 1),
+        ('controller-priority-without-menu', journal_only + 'MenuControllerPriority=1\n', True, 0),
+        ('controller-priority-invalid', journal_only + 'MenuControllerPriority=yes\n', False, 0),
+        ('controller-priority-legacy', '[General]\nControllerMenus=1\nSuppressJumpAndCrouchInMenus=1\n', True, 1),
     ]
     book_cases = [
         ('book-deferred-alone', journal_only + 'BookDeferredUnpause=1\n', True, 0),
