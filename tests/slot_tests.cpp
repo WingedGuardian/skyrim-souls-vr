@@ -165,6 +165,32 @@ static_assert(offsetof(ControllerEventFixture, code) == 0x20);
 static_assert(offsetof(ControllerEventFixture, x) == 0x28);
 static_assert(offsetof(ControllerEventFixture, value) == 0x30);
 
+bool fixtureHasId(const RE::InputEvent*) { return true; }
+
+void testFollowerTraceSamples() {
+    const std::uintptr_t eventTable[]{0, reinterpret_cast<std::uintptr_t>(&fixtureHasId)};
+    const auto vtable = reinterpret_cast<std::uintptr_t>(eventTable);
+    ControllerEventFixture button, stick;
+    button.vtable = stick.vtable = vtable;
+    button.next = stick.event();
+    stick.type = static_cast<unsigned>(RE::INPUT_EVENT_TYPE::kThumbstick);
+    stick.code = RE::ThumbstickEvent::InputTypes::kLeftThumbstick;
+    button.held = 1;
+    auto samples = sampleFollowerInput(button.event(), FollowerInputState::dialogueAndTrade, 1000);
+    expect(!samples[0].event && !samples[1].event, "follower trace ignores repeats and neutral axes");
+    button.held = 0;
+    stick.x = -0.75f;
+    samples = sampleFollowerInput(button.event(), FollowerInputState::dialogueAndTrade, 1000);
+    expect(samples[0].event == button.event() && samples[0].id == button.code &&
+           samples[1].event == stick.event() && samples[1].id == stick.code,
+           "follower trace samples fresh buttons and signed stick deflection");
+    samples = sampleFollowerInput(button.event(), FollowerInputState::dialogueAndTrade, 1200);
+    expect(!samples[0].event && !samples[1].event, "follower overlap sampling is rate limited");
+    samples = sampleFollowerInput(button.event(), FollowerInputState::trade, 1200);
+    expect(samples[0].event == button.event() && samples[1].event == stick.event(),
+           "trade after dialogue closes has its own sampling budget");
+}
+
 unsigned focusMenuCalls{}, focusGameplayCalls{}, focusMarks{}, focusReleases{}, foreignBatches{};
 bool menuFirst{}, closeDuringDelivery{}, nativeAdmitsGameplay{true};
 void* fixtureControls{};
@@ -424,6 +450,7 @@ void testSlots() {
     testCloseCall();
     testHideDispatch();
     testControllerFocusDispatch();
+    testFollowerTraceSamples();
     std::printf("%u Windows slot, close dispatch and forwarding checks passed\n", tests);
 }
 }

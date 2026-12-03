@@ -52,6 +52,7 @@ MENU_TRACE_RANGES = {
     "controllerFocusRanges": [(0xC519EA, 0x76), (0xC51A66, 0x49), (0xC52BC0, 0x298), (0x72BD70, 0x131),
                               (0x72DB00, 0x165), (0x72DC70, 0x1AC), (0x72C7B0, 0x7B), (0x72C840, 0xF2),
                               (0x72BFE0, 0x25)],
+    "followerContextRanges": [(0xF1B048, 12), (0xC4E480, 0x63)],
     "stickOwnershipRanges": [(0xF1AF3A, 80), (0xF1B06F, 29), (0xF1D000, 40)],
 }
 STOCK_ENGINE = '28fbe6abe4c221c6c9131737fbe8b86ea81638e69f62d9fdb9cbaa653186a0ab'

@@ -31,11 +31,11 @@ struct TraceCadence {
     std::atomic<std::uint64_t> next{};
     std::atomic<unsigned> samples{};
 
-    bool take(std::uint64_t now, std::uint64_t interval) noexcept {
+    bool take(std::uint64_t now, std::uint64_t interval, unsigned limit = 80) noexcept {
         auto boundary = next.load(std::memory_order_relaxed);
-        return samples.load(std::memory_order_relaxed) < 80 && now >= boundary &&
+        return samples.load(std::memory_order_relaxed) < limit && now >= boundary &&
                next.compare_exchange_strong(boundary, now + interval, std::memory_order_relaxed) &&
-               samples.fetch_add(1, std::memory_order_relaxed) < 80;
+               samples.fetch_add(1, std::memory_order_relaxed) < limit;
     }
 };
 
@@ -88,6 +88,11 @@ constexpr auto distanceMenus = std::array{&container, &barter, &gift};
 std::uintptr_t image{};
 std::atomic<bool> active{};
 std::atomic_flag attempted{};
+bool followerInputDiagnostics{};
+bool followerContextVerified{};
+std::uintptr_t followerOpeningIdentity{};  // Native UI message locks only.
+enum class FollowerInputState { closed, trade, dialogueAndTrade };
+std::atomic<FollowerInputState> followerInputState{};
 HANDLE logHandle = INVALID_HANDLE_VALUE;
 
 static_assert(offsetof(RE::IMenu, menuFlags) == 0x1c);
@@ -192,7 +197,10 @@ void __declspec(noinline) dispatchClose(EventSource* source, const RE::MenuOpenC
                 // Native removal already consumed the pause bit. Resolve the cache
                 // afresh while both native locks are held, before dispatch can reenter.
                 const auto result = restoreCached(*target, *ui, *event);
-                if (result != CloseAction::keepWatching) target->openedIdentity = 0;
+                if (result != CloseAction::keepWatching) {
+                    if (target == &container) followerOpeningIdentity = 0;
+                    target->openedIdentity = 0;
+                }
                 if (target->closeSamples++ < 12) {
                     char line[100]{};
                     const char* status = result == CloseAction::restoreCached ? "cache-restored" :
@@ -465,6 +473,8 @@ __declspec(noinline) RE::UI_MESSAGE_RESULTS bridge(RE::IMenu* menu, RE::UIMessag
             : applyShow(after, message.type.underlying(), static_cast<unsigned>(result), ready, nameMatches, true);
         if (action == Decision::changed) {
             target.openedIdentity = reinterpret_cast<std::uintptr_t>(menu);
+            if constexpr (&target == &container)
+                followerOpeningIdentity = followerOpening ? target.openedIdentity : 0;
             if constexpr (&target == &container || &target == &barter || &target == &gift) {
                 if (target.advanceInstalled) {
                     target.distanceClose.begin();
@@ -719,6 +729,8 @@ public:
             if (!std::strcmp(name, container.name)) bit = 4;
             if (bit && event->opening) open.fetch_or(bit, std::memory_order_relaxed);
             if (bit && !event->opening) open.fetch_and(~bit, std::memory_order_relaxed);
+            if (followerInputDiagnostics && (bit == 4 || !std::strcmp(name, "Dialogue Menu")))
+                traceFollowerRouting(*event, source);
         }
         refreshControllerInput(event ? source : nullptr);
         return RE::BSEventNotifyControl::kContinue;
@@ -737,6 +749,54 @@ public:
     std::atomic<bool> trace{};
 
 private:
+    static unsigned installedInputContext() noexcept {
+        constexpr unsigned unavailable = ~0u;
+        if (!followerContextVerified) return unavailable;
+        // Stock menu insertion uses this ControlMap singleton. Its native
+        // push reads the bounded priority stack pointer and size at 0x120/0x130.
+        const auto* controlMap = *reinterpret_cast<const std::byte* const*>(image + 0x2f8aaa0);
+        if (!controlMap) return unavailable;
+        struct ContextStack {
+            const unsigned* entries;
+            std::uint64_t capacityAndPadding;
+            unsigned size;
+        } stack{};
+        if (!ReadProcessMemory(GetCurrentProcess(), controlMap + 0x120, &stack, sizeof(stack), nullptr) ||
+            !stack.entries || !stack.size || stack.size > 10) return unavailable;
+        std::array<unsigned, 10> contexts{};
+        if (!ReadProcessMemory(GetCurrentProcess(), stack.entries, contexts.data(),
+                               stack.size * sizeof(unsigned), nullptr)) return unavailable;
+        return contexts[stack.size - 1];
+    }
+
+    static void traceFollowerRouting(const RE::MenuOpenCloseEvent& event, EventSource* source) noexcept {
+        if (source != static_cast<EventSource*>(registeredUi) || !active.load(std::memory_order_acquire)) return;
+        const auto* ui = lockedUi(GetCurrentThreadId());
+        if (!ui || ui != registeredUi) return;
+        const RE::IMenu* trade{};
+        const RE::IMenu* dialogue{};
+        for (const auto& entry : ui->menuMap) {
+            const auto* menu = entry.second.menu.get();
+            if (!menu || !menu->menuFlags.all(RE::IMenu::Flag::kOnStack)) continue;
+            if (reinterpret_cast<std::uintptr_t>(menu) == followerOpeningIdentity) trade = menu;
+            else if (!std::strcmp(entry.first.c_str(), "Dialogue Menu")) dialogue = menu;
+        }
+        const auto state = !trade ? FollowerInputState::closed :
+                          dialogue ? FollowerInputState::dialogueAndTrade : FollowerInputState::trade;
+        if (followerInputState.exchange(state, std::memory_order_acq_rel) == state) return;
+        static unsigned transitions{};
+        if (transitions++ >= 16) return;
+        char line[192]{};
+        const auto outgoing = GetLastError();
+        std::snprintf(line, sizeof(line),
+                      "Follower input state=%u event=%s opening=%u pauses=%u trade_context=%u dialogue_context=%u stack_top=%u\n",
+                      unsigned(state), event.menuName.c_str(), unsigned(event.opening), ui->numPausesGame,
+                      trade ? trade->inputContext.underlying() : ~0u,
+                      dialogue ? dialogue->inputContext.underlying() : ~0u, installedInputContext());
+        record(line);
+        SetLastError(outgoing);
+    }
+
     static void markBookPauseStart(EventSource* source) noexcept {
         if (source != static_cast<EventSource*>(registeredUi)) return;
         const auto* ui = lockedUi(GetCurrentThreadId());
@@ -866,15 +926,77 @@ bool priorityActive() noexcept {
     return controllerPriorityInstalled.load(std::memory_order_acquire) && active.load(std::memory_order_acquire);
 }
 
+struct FollowerInputSample {
+    const InputEvent* event{};
+    RE::INPUT_EVENT_TYPE type{};
+    unsigned device{}, id{};
+    char before[28]{};
+};
+
+using FollowerInputSamples = std::array<FollowerInputSample, 2>;
+
+FollowerInputSamples sampleFollowerInput(const InputEvent* head, FollowerInputState state,
+                                         std::uint64_t now) noexcept {
+    FollowerInputSamples samples{};
+    static std::array<std::array<TraceCadence, 2>, 2> cadence{};
+    unsigned remaining = 32;
+    for (auto* event = head; event && remaining--; event = event->next) {
+        const auto device = static_cast<unsigned>(event->GetDevice());
+        const auto type = event->GetEventType();
+        const bool button = type == RE::INPUT_EVENT_TYPE::kButton;
+        if (!controllerDevice(device) || (!button && type != RE::INPUT_EVENT_TYPE::kThumbstick)) continue;
+        auto& sample = samples[button ? 0 : 1];
+        if (sample.event) continue;
+        if (button) {
+            if (!(traceRead<float>(event, 0x30) > 0) || traceRead<float>(event, 0x34) != 0) continue;
+        } else {
+            const auto* stick = static_cast<const RE::ThumbstickEvent*>(event);
+            if (std::max(std::abs(stick->xValue), std::abs(stick->yValue)) < 0.3f) continue;
+        }
+        const auto* identity = event->AsIDEvent();
+        if (!identity || !cadence[state == FollowerInputState::dialogueAndTrade][button].take(now, 300, 8)) continue;
+        sample = {event, type, device, identity->GetIDCode(), {}};
+        std::snprintf(sample.before, sizeof(sample.before), "%.27s", identity->userEvent.c_str());
+    }
+    return samples;
+}
+
+void recordFollowerInput(const FollowerInputSamples& samples, const InputEvent* head,
+                         FollowerInputState state, bool menuOwnsInput) noexcept {
+    for (const auto& sample : samples) {
+        if (!sample.event) continue;
+        const char* after = "<not retained>";
+        unsigned remaining = 32;
+        for (auto* event = head; event && remaining--; event = event->next) {
+            if (event != sample.event || event->GetEventType() != sample.type ||
+                static_cast<unsigned>(event->GetDevice()) != sample.device) continue;
+            const auto* identity = event->AsIDEvent();
+            if (identity && identity->GetIDCode() == sample.id) after = identity->userEvent.c_str();
+            break;
+        }
+        char line[176]{};
+        std::snprintf(line, sizeof(line), "Follower input state=%u focus=%u type=%u device=%u id=%u action=\"%.27s\"->\"%.27s\"\n",
+                      unsigned(state), unsigned(menuOwnsInput), unsigned(sample.type), sample.device,
+                      sample.id, sample.before, after);
+        record(line);
+    }
+}
+
 void sendInputBatch(void* source, InputEvent* const* events) {
     const auto original = originalInputBatch.load(std::memory_order_acquire);
     if (!priorityActive()) return original(source, events);
     const auto incoming = GetLastError();
     const InputBatch batch(controllerFocus.load(std::memory_order_acquire));
+    const auto followerState = followerInputDiagnostics ? followerInputState.load(std::memory_order_acquire)
+                                                        : FollowerInputState::closed;
+    const auto samples = events && followerState != FollowerInputState::closed
+        ? sampleFollowerInput(*events, followerState, GetTickCount64()) : FollowerInputSamples{};
     SetLastError(incoming);
     original(source, events);
     const auto outgoing = GetLastError();
     const auto focus = controllerFocus.load(std::memory_order_acquire);
+    if (events && followerState != FollowerInputState::closed)
+        recordFollowerInput(samples, *events, followerState, batch.owns(focus));
     if (events && batch.owns(focus)) {
         // The stock poller clears its queue only after this call. Record axes
         // even on a batch for which stock PlayerControls was already paused.
@@ -1506,7 +1628,13 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
         record("Menu diagnostics refused on this desktop\n");
     }
     const bool wantsPriority = settings.menuControllerPriority && settings.any();
+    followerInputDiagnostics = settings.menuDiagnostics && settings.followerGear && wantsPriority;
     const bool priority = wantsPriority && installControllerPriority(chainForeign);
+    if (priority && followerInputDiagnostics) {
+        followerContextVerified = matchesTraceRanges(followerContextRanges);
+        record(followerContextVerified ? "Follower input and context observation enabled\n"
+                                       : "Follower input observation enabled; context stack bytes differ\n");
+    }
     const bool observeJump = diagnose && publishTrace(jumpThumbstickSlot, jumpThumbstickCode, &observePlayerStick<true>);
     const bool observeSneak = diagnose && publishTrace(sneakThumbstickSlot, sneakThumbstickCode, &observePlayerStick<false>);
     const bool menuSinkInstalled = priority || observeJump || observeSneak;
