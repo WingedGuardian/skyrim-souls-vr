@@ -801,6 +801,7 @@ void observePlayerStick(RE::PlayerInputHandler* handler, RE::ThumbstickEvent* ev
 
 using InputEvent = RE::InputEvent;
 using InputBatchDispatch = void (*)(void*, InputEvent* const*);
+std::atomic<InputBatchDispatch> originalInputBatch{};
 using PlayerInputDispatch = void (*)(void*, InputEvent*);
 
 struct InputBatch;
@@ -866,7 +867,7 @@ bool priorityActive() noexcept {
 }
 
 void sendInputBatch(void* source, InputEvent* const* events) {
-    const auto original = reinterpret_cast<InputBatchDispatch>(image + inputBatchDispatch);
+    const auto original = originalInputBatch.load(std::memory_order_acquire);
     if (!priorityActive()) return original(source, events);
     const auto incoming = GetLastError();
     const InputBatch batch(controllerFocus.load(std::memory_order_acquire));
@@ -931,6 +932,40 @@ bool matchesTraceRanges(std::span<const Range> ranges) noexcept {
 
 using InputWord = std::array<unsigned char, 8>;
 
+bool executableInputDestination(std::uintptr_t address) noexcept {
+    MEMORY_BASIC_INFORMATION region{};
+    if (!VirtualQuery(reinterpret_cast<const void*>(address), &region, sizeof(region)) ||
+        region.State != MEM_COMMIT || region.Protect & PAGE_GUARD) return false;
+    constexpr DWORD executable = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    return (region.Protect & executable) != 0;
+}
+
+InputBatchDispatch currentBatchDispatch(std::uintptr_t site, const InputWord& word, bool chainForeign) noexcept {
+    // Preserve CALL's instruction form and its neighbors. Only its already
+    // installed rel32 target can differ. The native caller owns the ABI.
+    if (word[0] != stockInputBatchWord[0] || word[1] != 0xe8 ||
+        word[6] != stockInputBatchWord[6] || word[7] != stockInputBatchWord[7]) return nullptr;
+    std::int32_t displacement{};
+    std::memcpy(&displacement, word.data() + 2, sizeof(displacement));
+    const auto destination = site + 6 + displacement;
+    const bool returnsToPoller = destination >= site - 0x80 && destination < site + 0x4f;
+    if (destination != image + inputBatchDispatch &&
+        (!chainForeign || returnsToPoller || !executableInputDestination(destination))) return nullptr;
+    return reinterpret_cast<InputBatchDispatch>(destination);
+}
+
+bool checkControllerRanges(std::span<const Range> ranges, const char* name) noexcept {
+    for (const auto& range : ranges) {
+        if (rangeMatches(image + range.rva, range.bytes.data(), range.bytes.size())) continue;
+        char line[128]{};
+        std::snprintf(line, sizeof(line), "Controller priority refused: %s differs at RVA 0x%llx\n",
+                      name, static_cast<unsigned long long>(range.rva));
+        record(line);
+        return false;
+    }
+    return true;
+}
+
 template<std::size_t N, class Fn>
 bool prepareInputCall(InputWord& word, std::uintptr_t site, std::size_t callOffset,
                       const std::array<unsigned char, N>& prefix, Fn destination) {
@@ -954,13 +989,21 @@ bool prepareInputCall(InputWord& word, std::uintptr_t site, std::size_t callOffs
     return true;
 }
 
-bool installControllerPriority() noexcept {
-    if (!matchesTraceRanges(controllerFocusRanges)) return false;
+bool installControllerPriority(bool chainForeign) noexcept {
+    if (!checkControllerRanges(stickOwnershipRanges, "menu ownership") ||
+        !checkControllerRanges(controllerFocusRanges, "input dispatch")) return false;
     try {
         const auto batchSite = image + inputBatchWord;
         const auto admissionSite = image + playerAdmissionWord;
         const auto playerSite = image + playerInputWord;
-        auto batch = stockInputBatchWord;
+        InputWord observedBatch{};
+        std::memcpy(observedBatch.data(), reinterpret_cast<const void*>(batchSite), observedBatch.size());
+        const auto previousBatch = currentBatchDispatch(batchSite, observedBatch, chainForeign);
+        if (!previousBatch) {
+            record("Controller priority refused: native batch call is unrecognized or chaining is disabled\n");
+            return false;
+        }
+        auto batch = observedBatch;
         auto admission = stockPlayerAdmissionWord;
         auto player = stockPlayerInputWord;
         // The gameplay pair of MOVs is relocated into the relay. After CALL,
@@ -971,19 +1014,27 @@ bool installControllerPriority() noexcept {
         constexpr std::array<unsigned char, 0> unchangedArguments{};
         if (!prepareInputCall(batch, batchSite, 1, unchangedArguments, &sendInputBatch) ||
             !prepareInputCall(admission, admissionSite, 0, unchangedArguments, &admitPlayerInput) ||
-            !prepareInputCall(player, playerSite, 0, playerArguments, &dispatchPlayerInput)) return false;
+            !prepareInputCall(player, playerSite, 0, playerArguments, &dispatchPlayerInput)) {
+            record("Controller priority refused: could not prepare input dispatch relays\n");
+            return false;
+        }
+        originalInputBatch.store(previousBatch, std::memory_order_release);
         struct Patch {
             std::uintptr_t site;
             std::uint64_t stock, replacement;
         };
         const Patch patches[]{
-            {batchSite, std::bit_cast<std::uint64_t>(stockInputBatchWord), std::bit_cast<std::uint64_t>(batch)},
+            {batchSite, std::bit_cast<std::uint64_t>(observedBatch), std::bit_cast<std::uint64_t>(batch)},
             {admissionSite, std::bit_cast<std::uint64_t>(stockPlayerAdmissionWord), std::bit_cast<std::uint64_t>(admission)},
             {playerSite, std::bit_cast<std::uint64_t>(stockPlayerInputWord), std::bit_cast<std::uint64_t>(player)}
         };
         for (std::size_t i = 0; i < std::size(patches); ++i) {
             const auto& patch = patches[i];
             if (exchangeCloseCall(reinterpret_cast<void*>(patch.site), patch.stock, patch.replacement)) continue;
+            char line[128]{};
+            std::snprintf(line, sizeof(line), "Controller priority refused: could not publish RVA 0x%llx\n",
+                          static_cast<unsigned long long>(patch.site - image));
+            record(line);
             // A partial publication is transparent until all sites are armed.
             while (i) {
                 const auto& applied = patches[--i];
@@ -991,8 +1042,13 @@ bool installControllerPriority() noexcept {
             }
             return false;
         }
+        record(previousBatch == reinterpret_cast<InputBatchDispatch>(image + inputBatchDispatch)
+                   ? "Controller priority bound the stock input batch dispatcher\n"
+                   : "Controller priority preserved the existing input batch call chain\n");
         return true;
-    } catch (...) {}
+    } catch (...) {
+        record("Controller priority refused: input relay preparation threw\n");
+    }
     return false;
 }
 
@@ -1450,7 +1506,7 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
         record("Menu diagnostics refused on this desktop\n");
     }
     const bool wantsPriority = settings.menuControllerPriority && settings.any();
-    const bool priority = wantsPriority && matchesTraceRanges(stickOwnershipRanges) && installControllerPriority();
+    const bool priority = wantsPriority && installControllerPriority(chainForeign);
     const bool observeJump = diagnose && publishTrace(jumpThumbstickSlot, jumpThumbstickCode, &observePlayerStick<true>);
     const bool observeSneak = diagnose && publishTrace(sneakThumbstickSlot, sneakThumbstickCode, &observePlayerStick<false>);
     const bool menuSinkInstalled = priority || observeJump || observeSneak;

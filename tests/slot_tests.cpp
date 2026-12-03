@@ -165,7 +165,7 @@ static_assert(offsetof(ControllerEventFixture, code) == 0x20);
 static_assert(offsetof(ControllerEventFixture, x) == 0x28);
 static_assert(offsetof(ControllerEventFixture, value) == 0x30);
 
-unsigned focusMenuCalls{}, focusGameplayCalls{}, focusMarks{}, focusReleases{};
+unsigned focusMenuCalls{}, focusGameplayCalls{}, focusMarks{}, focusReleases{}, foreignBatches{};
 bool menuFirst{}, closeDuringDelivery{}, nativeAdmitsGameplay{true};
 void* fixtureControls{};
 InputEvent* fixtureEvent{};
@@ -201,14 +201,28 @@ void fakeInputFanout(void* source, InputEvent* const* events) {
     SetLastError(812);
 }
 
+void fakeExistingInputHook(void* source, InputEvent* const* events) {
+    ++foreignBatches;
+    fakeInputFanout(source, events);
+}
+
+InputWord encodeFixtureBatchCall(std::uintptr_t site, std::uintptr_t destination) {
+    InputWord word = stockInputBatchWord;
+    const auto relative = static_cast<std::int32_t>(destination - site - 6);
+    std::memcpy(word.data() + 2, &relative, sizeof(relative));
+    return word;
+}
+
 void testControllerFocusDispatch() {
     const auto oldImage = image;
     auto* memory = static_cast<unsigned char*>(VirtualAlloc(nullptr, inputBatchDispatch + 4096,
         MEM_RESERVE, PAGE_NOACCESS));
-    expect(memory != nullptr, "reserve address space for the four stock input routines");
+    expect(memory != nullptr, "reserve address space for the stock and foreign input routines");
     image = reinterpret_cast<std::uintptr_t>(memory);
+    constexpr auto existingOverlay = inputBatchDispatch + 0x100;
     const std::pair<std::uintptr_t, std::uintptr_t> stubs[]{
         {inputBatchDispatch, reinterpret_cast<std::uintptr_t>(&fakeInputFanout)},
+        {existingOverlay, reinterpret_cast<std::uintptr_t>(&fakeExistingInputHook)},
         {playerInputAdmission, reinterpret_cast<std::uintptr_t>(&fakeInputAdmission)},
         {playerInputDispatch, reinterpret_cast<std::uintptr_t>(&fakeFocusedGameplay)},
         {markHeldControls, reinterpret_cast<std::uintptr_t>(&fakeMarkHeld)},
@@ -228,6 +242,26 @@ void testControllerFocusDispatch() {
                "protect executable stock input stub");
         expect(FlushInstructionCache(GetCurrentProcess(), memory + rva, 14) != 0, "flush stock input stub");
     }
+
+    const auto site = image + inputBatchWord;
+    const auto overlayCall = encodeFixtureBatchCall(site, image + existingOverlay);
+    expect(currentBatchDispatch(site, stockInputBatchWord, false) ==
+           reinterpret_cast<InputBatchDispatch>(image + inputBatchDispatch), "recognize stock input call");
+    expect(!currentBatchDispatch(site, overlayCall, false), "honor disabled foreign chaining");
+    const auto chained = currentBatchDispatch(site, overlayCall, true);
+    expect(chained == reinterpret_cast<InputBatchDispatch>(image + existingOverlay),
+           "accept the existing executable rel32 hook without a module version pin");
+    auto changedOpcode = overlayCall;
+    changedOpcode[1] = 0xe9;
+    expect(!currentBatchDispatch(site, changedOpcode, true), "reject a changed call opcode");
+    auto changedNeighbor = overlayCall;
+    changedNeighbor[7] ^= 1;
+    expect(!currentBatchDispatch(site, changedNeighbor, true), "reject changed native continuation");
+    expect(!currentBatchDispatch(site, encodeFixtureBatchCall(site, site + 6), true),
+           "reject a call targeting its own continuation");
+    expect(!currentBatchDispatch(site, encodeFixtureBatchCall(site, image + inputBatchDispatch - 4096), true),
+           "reject a non-executable target");
+    originalInputBatch.store(chained);
 
     ControllerEventFixture button;
     ControllerEventFixture axis;
@@ -289,8 +323,11 @@ void testControllerFocusDispatch() {
     sendInputBatch(fixtureControls, &fixtureEvent);
     expect(focusMarks == 5 && focusReleases == 5 && focusGameplayCalls == calls,
            "held cleanup runs when the newly focused menu has no new input events");
+    expect(foreignBatches == focusMenuCalls && foreignBatches == 15,
+           "existing input chain receives every batch including the focused close");
 
     controllerPriorityInstalled.store(false);
+    originalInputBatch.store(nullptr);
     controllerFocus.store(0);
     releasedFocusGeneration = 0;
     controllerResume = {};

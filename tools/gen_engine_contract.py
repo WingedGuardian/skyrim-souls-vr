@@ -47,7 +47,9 @@ MENU_TRACE_RANGES = {
     # its normal update. The pause setter takes UI, an interned name, and pause.
     "bookDeferredRanges": [(0x881612, 0x2f), (0x8819C0, 0x9F4), (0x882F80, 0x6D4), (0x883660, 0x399),
                            (0xF1BF80, 0x14C)],
-    "controllerFocusRanges": [(0xC519E0, 0xAF), (0xC52BC0, 0x298), (0x72BD70, 0x131),
+    # PollInputDevices can have an entry detour. Its interior still loads
+    # the two stock dispatch arguments and resumes after the rel32 call.
+    "controllerFocusRanges": [(0xC519EA, 0x76), (0xC51A66, 0x49), (0xC52BC0, 0x298), (0x72BD70, 0x131),
                               (0x72DB00, 0x165), (0x72DC70, 0x1AC), (0x72C7B0, 0x7B), (0x72C840, 0xF2),
                               (0x72BFE0, 0x25)],
     "stickOwnershipRanges": [(0xF1AF3A, 80), (0xF1B06F, 29), (0xF1D000, 40)],

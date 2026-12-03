@@ -112,7 +112,9 @@ event that closes it. Keyboard and mouse events continue along their original ro
 HUD overlays without menu context leave gameplay input alone. Gameplay resumes on fresh
 button presses and after held sticks return to neutral. The game retains its existing pause
 and scheduling behavior. The old `SuppressJumpAndCrouchInMenus` setting is accepted when
-`MenuControllerPriority` is omitted. This option defaults off pending headset acceptance.
+`MenuControllerPriority` is omitted. With `ChainForeignHandlers=1`, controller priority
+preserves an existing executable input-dispatch callback at the verified native call.
+The option defaults off pending headset acceptance.
 
 The headset browse experiment confirmed visible world motion. Face-button behavior, settings, MCM, and save/load/quit are unqualified, and Journal stays paused by default.
 
