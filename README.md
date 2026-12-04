@@ -100,11 +100,20 @@ reports the plugin as incompatible during load. Logs are in
 `SkyrimSoulsVR-skyui-gate.log` (the gate logs poll and delivery counts, and whether deliveries held the engine's UI locks, every 30 s; the previous session's copy is kept as
 `SkyrimSoulsVR-skyui-gate.previous.log`).
 
+## All-menu development testing
+
+Use the all-menu profile in [tools/SkyrimSoulsVRInventory.dev.ini](tools/SkyrimSoulsVRInventory.dev.ini)
+as the installed INI for manual development tests. It enables every implemented menu
+option, controller priority and the bounded traces in one session. Keep the full
+profile enabled between development passes. Use a narrower profile when investigating
+a specific regression that calls for a comparison. The distributed INI defines the
+release defaults.
+
 ## Journal development diagnostics
 
 The same DLL supports the ordinary menu options and the Journal diagnostics. Both diagnostics default to off and require `ControllerMenus=1`. `JournalInputTrace=1` records up to 64 button events at each of Journal's native input admission and dispatch callbacks in the controller-menus log. The trace forwards the stock result and leaves menu flags alone. An event absent from the trace may have stopped upstream of Journal.
 
-Leave `JournalBrowseExperiment=0` for a stock-input trace. Set it to `1` in a separate run of the same DLL to enable the guarded unpausing experiment. Both modes accept the normal Windows desktop (`Default`) and toolkit private test desktops. To isolate Journal, set the other menu switches to zero. The experiment requires an exact stock opening with no paused parent.
+`JournalBrowseExperiment=1` enables guarded unpausing and can run together with `JournalInputTrace=1`. Both modes accept the normal Windows desktop (`Default`) and toolkit private test desktops. The experiment requires an exact stock opening with no paused parent.
 
 `MenuControllerPriority=1` enables the experimental controller focus handoff. The focused
 interactive menu owns controller events for the entire native input batch, including the
