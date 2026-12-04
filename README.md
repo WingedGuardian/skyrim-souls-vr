@@ -105,8 +105,7 @@ reports the plugin as incompatible during load. Logs are in
 Use the all-menu profile in [tools/SkyrimSoulsVRInventory.dev.ini](tools/SkyrimSoulsVRInventory.dev.ini)
 as the installed INI for manual development tests. It enables every implemented menu
 option, controller priority and the bounded traces in one session. Keep the full
-profile enabled between development passes. Use a narrower profile when investigating
-a specific regression that calls for a comparison. The distributed INI defines the
+profile enabled between development passes. Use a narrower profile only when a targeted comparison has been agreed. The distributed INI defines the
 release defaults.
 
 ## Journal development diagnostics
