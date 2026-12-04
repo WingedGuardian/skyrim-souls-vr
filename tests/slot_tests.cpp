@@ -180,6 +180,13 @@ void testFollowerTraceSamples() {
     expect(!samples[0].event && !samples[1].event, "follower trace ignores repeats and neutral axes");
     button.held = 0;
     stick.x = -0.75f;
+    expect(controllerOnlyBatch(button.event()), "verified controller-only batch can bypass dialogue remap");
+    button.device = 0;
+    expect(!controllerOnlyBatch(button.event()), "mixed keyboard and controller batch preserves dialogue remap");
+    button.device = 3;
+    stick.next = button.event();
+    expect(!controllerOnlyBatch(button.event()), "malformed cyclic input retains stock routing");
+    stick.next = nullptr;
     samples = sampleFollowerInput(button.event(), FollowerInputState::dialogueAndTrade, 1000);
     expect(samples[0].event == button.event() && samples[0].id == button.code &&
            samples[1].event == stick.event() && samples[1].id == stick.code,
@@ -239,6 +246,51 @@ InputWord encodeFixtureBatchCall(std::uintptr_t site, std::uintptr_t destination
     return word;
 }
 
+RE::BSEventNotifyControl fakeStockMenuInput(void*, InputEvent* const* events, RE::BSTEventSource<InputEvent*>*) {
+    expect(events && *events == fixtureEvent, "trade copies neither the physical event nor the batch pointer");
+    return RE::BSEventNotifyControl::kContinue;
+}
+
+RE::BSEventNotifyControl fakeDialogueMenuInput(void*, InputEvent* const*, RE::BSTEventSource<InputEvent*>*) {
+    return RE::BSEventNotifyControl::kStop;
+}
+
+void testDialogueTradeHandoff(ControllerEventFixture& button) {
+    using Return = RE::BSEventNotifyControl;
+    auto saved = reinterpret_cast<MenuInput>(image + menuInputNative);
+    dialogueContinuation = &saved;
+    dialogueMenuInput.store(&fakeDialogueMenuInput);
+    dialogueTradeInstalled = true;
+    fixtureEvent = button.event();
+    followerTradeOwnsContext.store(true);
+    expect(routeFollowerMenuInput(nullptr, &fixtureEvent, nullptr) == Return::kStop,
+           "input outside the native batch keeps the dialogue handler");
+    {
+        const InputBatch batch(controllerFocus.load());
+        expect(routeFollowerMenuInput(nullptr, &fixtureEvent, nullptr) == Return::kContinue,
+               "owned follower trade routes physical controls to the native menu handler");
+        dialogueTradeInstalled = false;
+        expect(routeFollowerMenuInput(nullptr, &fixtureEvent, nullptr) == Return::kStop,
+               "partial publication remains forwarding-only");
+        dialogueTradeInstalled = true;
+        button.device = 0;
+        expect(routeFollowerMenuInput(nullptr, &fixtureEvent, nullptr) == Return::kStop,
+               "keyboard events reach the original dialogue handler");
+        button.device = 3;
+        followerTradeOwnsContext.store(false);
+        expect(routeFollowerMenuInput(nullptr, &fixtureEvent, nullptr) == Return::kStop,
+               "ordinary dialogue keeps its input handling");
+        followerTradeOwnsContext.store(true);
+        saved = &fakeDialogueMenuInput;
+        expect(routeFollowerMenuInput(nullptr, &fixtureEvent, nullptr) == Return::kStop,
+               "late downstream change keeps forwarding through the original hook");
+    }
+    followerTradeOwnsContext.store(false);
+    dialogueTradeInstalled = false;
+    dialogueMenuInput.store(nullptr);
+    dialogueContinuation = nullptr;
+}
+
 void testControllerFocusDispatch() {
     const auto oldImage = image;
     auto* memory = static_cast<unsigned char*>(VirtualAlloc(nullptr, inputBatchDispatch + 4096,
@@ -249,6 +301,7 @@ void testControllerFocusDispatch() {
     const std::pair<std::uintptr_t, std::uintptr_t> stubs[]{
         {inputBatchDispatch, reinterpret_cast<std::uintptr_t>(&fakeInputFanout)},
         {existingOverlay, reinterpret_cast<std::uintptr_t>(&fakeExistingInputHook)},
+        {menuInputNative, reinterpret_cast<std::uintptr_t>(&fakeStockMenuInput)},
         {playerInputAdmission, reinterpret_cast<std::uintptr_t>(&fakeInputAdmission)},
         {playerInputDispatch, reinterpret_cast<std::uintptr_t>(&fakeFocusedGameplay)},
         {markHeldControls, reinterpret_cast<std::uintptr_t>(&fakeMarkHeld)},
@@ -352,6 +405,7 @@ void testControllerFocusDispatch() {
     expect(foreignBatches == focusMenuCalls && foreignBatches == 15,
            "existing input chain receives every batch including the focused close");
 
+    testDialogueTradeHandoff(button);
     controllerPriorityInstalled.store(false);
     originalInputBatch.store(nullptr);
     controllerFocus.store(0);

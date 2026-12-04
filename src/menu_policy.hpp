@@ -73,9 +73,18 @@ constexpr CloseAction closeAction(bool cacheOwnsOpenedMenu, bool offStack, bool 
 enum class Decision { changed, alreadyUnpaused, forwarded, ignoredShow, onStack, freezeFrame };
 constexpr std::uint32_t pauseBit = 1, onStackBit = 0x40, freezeBits = 0x20 | 0x1000000;
 
+constexpr bool initializedMenuCanRelease(std::uint32_t flags, std::uint32_t pauses, bool ready) noexcept {
+    return ready && pauses == 1 &&
+           (flags & (pauseBit | onStackBit | freezeBits)) == (pauseBit | onStackBit);
+}
+
 constexpr bool bookCanRelease(std::uint32_t flags, std::uint32_t pauses, bool pageTexture, bool pageSetup) noexcept {
-    return pauses == 1 && (flags & (pauseBit | onStackBit | freezeBits)) == (pauseBit | onStackBit) &&
-           pageTexture && pageSetup;
+    return initializedMenuCanRelease(flags, pauses, pageTexture && pageSetup);
+}
+
+constexpr bool lockCanRelease(std::uint32_t flags, std::uint32_t pauses, bool nativeMainThread,
+                              bool initialized) noexcept {
+    return initializedMenuCanRelease(flags, pauses, nativeMainThread && initialized);
 }
 
 constexpr Decision applyShow(std::uint32_t& flags, unsigned message, unsigned result,

@@ -41,7 +41,8 @@ TRACE_SLOTS = {
 }
 MENU_TRACE_RANGES = {
     "bookTraceRanges": [(0x881A25, 30), (0x57C9B0, 31)],
-    "lockpickingTraceRanges": [(0x8C3ED8, 35)],
+    "lockpickingTraceRanges": [(0x8C3ED8, 0x59)],
+    "lockDeferredRanges": [(0x8C4C29, 0x2D)],
     "traceDispatchRanges": [(0xF1AA12, 25), (0xF1AC52, 0xAE), (0xF1B1DA, 43), (0xF1CB10, 0xC3)],
     # Book Update initializes missing textures and completes page setup before
     # its normal update. The pause setter takes UI, an interned name, and pause.
@@ -52,7 +53,7 @@ MENU_TRACE_RANGES = {
     "controllerFocusRanges": [(0xC519EA, 0x76), (0xC51A66, 0x49), (0xC52BC0, 0x298), (0x72BD70, 0x131),
                               (0x72DB00, 0x165), (0x72DC70, 0x1AC), (0x72C7B0, 0x7B), (0x72C840, 0xF2),
                               (0x72BFE0, 0x25)],
-    "followerContextRanges": [(0xF1B048, 12), (0xC4E480, 0x63)],
+    "followerContextRanges": [(0xF1B048, 12), (0xC4E480, 0x63), (0x8D3BF0, 0x50)],
     "stickOwnershipRanges": [(0xF1AF3A, 80), (0xF1B06F, 29), (0xF1D000, 40)],
 }
 STOCK_ENGINE = '28fbe6abe4c221c6c9131737fbe8b86ea81638e69f62d9fdb9cbaa653186a0ab'

@@ -124,7 +124,7 @@ and scheduling behavior. The old `SuppressJumpAndCrouchInMenus` setting is accep
 preserves an existing executable input-dispatch callback at the verified native call.
 The option defaults off pending headset acceptance.
 
-The headset browse experiment confirmed visible world motion. Face-button behavior, settings, MCM, and save/load/quit are unqualified, and Journal stays paused by default.
+The headset browse experiment confirmed visible world motion. Face buttons still need a native input fix. The measured Journal admission callback rejected mapped tab events before they reached its button callback. Keep Journal in the full development pass and check tabs, selection, and ordinary closing. Settings, MCM, and save/load/quit remain unqualified. Journal stays paused by default in the distributed INI.
 
 `MenuDiagnostics=1` enables bounded observation of Book and Lockpicking native Show and Update, signed Lockpicking stick input, and the native jump and crouch stick callbacks while Journal, Inventory, or a Container Menu is open. It also requires `ControllerMenus=1` and defaults off. A Book sample records the native startup state and whether a page texture exists. A Lockpicking sample records the current and expected initialization thread, initialization state, and native pick and lock angles. The traces can run with stock or experimental menu flags and forward the original input and message calls. A jump or crouch latch transition shows native handler state and should be compared with visible gameplay. Use the same DLL and controller settings in both comparisons.
 
@@ -136,12 +136,21 @@ texture. A close line records whether either milestone was seen. These timings m
 while the stock pause is held. Visual rendering and the native pause release are separate checks.
 
 The experimental `BookDeferredUnpause=1` option requires `BookMenu=1` and defaults off.
-It keeps the book's native pause during opening and requests one normal Book Update from
-the verified movie callback. The verified UI message handler releases the pause only
-after the same book is on the stack with a page texture, completed native page setup, and
-the sole pause. If the stock setup or the runtime checks cannot complete, the Book stays
-paused. Timing logs are optional. Page appearance, animation, and the perceived pause
-still need a headset test.
+It keeps the book's native pause during opening. After a handled native Update, the
+pause is released only when the same stacked book has a page texture, completed page
+setup, and owns the sole pause. A verified movie callback can request a normal Update
+when needed. With foreign chaining enabled, a compatible earlier Book handler can run
+first and forward the update, including the installed powerofthree's Tweaks Book hook.
+If the setup or runtime checks cannot complete, the book stays paused. Test appearance,
+page turns, close and reopen, and how long the initial pause feels both for placed
+books and books opened from Inventory.
+
+Lockpicking keeps the startup pause until the original menu completes setup on the
+game's main thread. It then releases only its own pause through the native UI setter.
+The native minigame still handles pick positioning, tension, breakage, and success.
+Check that a wrong pick position resists opening and the correct position succeeds.
+The native VR tension axis uses its magnitude. The sign of the pick-position axis
+controls where the pick moves.
 
 ### Item-menu compatibility in development
 
@@ -149,7 +158,12 @@ Replay both item workflows with the relevant unpause options enabled. A weapon r
 must open the filled-soul-gem list, accept a valid gem, increase the selected weapon's
 charge, and apply the stock gem consumption rules. A dialogue handover such as Malborn's
 must let the player select and transfer gear, close normally, and advance the quest.
-Ordinary follower exchange should still work in both directions.
+Ordinary follower exchange should still work in both directions. With native controller
+priority and foreign chaining enabled, the qualified Dialogue Movement Enabler VR
+handler yields a controller-only input batch to the vanilla MenuControls listener when
+an unpaused follower trade owns the item context over Dialogue. Ordinary dialogue and
+mixed-device batches still take the installed handler. The log reports whether the
+compatibility route armed. Verify transfer and closing while Dialogue is still open.
 
 ## Building
 

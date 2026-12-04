@@ -204,7 +204,9 @@ def main():
         ('book-deferred-enabled', journal_only.replace('BookMenu=0', 'BookMenu=1') + 'BookDeferredUnpause=1\n', True, 1),
         ('book-deferred-invalid', journal_only + 'BookDeferredUnpause=yes\n', False, 0),
     ]
-    for label, text, loads, pools in LOADER_CASES + journal_cases + book_cases:
+    dev_profile = (HERE / 'tools/SkyrimSoulsVRInventory.dev.ini').read_text(encoding='utf-8')
+    dev_case = [('dev-all-menus', dev_profile, True, 1)]
+    for label, text, loads, pools in LOADER_CASES + journal_cases + book_cases + dev_case:
         ini.write_text(text)
         result = json.loads(run(f'loader-{label}', output / 'config_loader_host.exe',
                                 'valid-config' if loads else 'bad-config', dll))

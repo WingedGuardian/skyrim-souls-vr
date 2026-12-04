@@ -90,6 +90,9 @@ std::atomic<bool> active{};
 std::atomic_flag attempted{};
 bool followerInputDiagnostics{};
 bool followerContextVerified{};
+bool followerRoutingEnabled{};
+bool dialogueTradeInstalled{};
+std::atomic<bool> followerTradeOwnsContext{};
 std::uintptr_t followerOpeningIdentity{};  // Native UI message locks only.
 enum class FollowerInputState { closed, trade, dialogueAndTrade };
 std::atomic<FollowerInputState> followerInputState{};
@@ -134,8 +137,11 @@ struct BookOpeningTrace {
 };
 BookOpeningTrace bookOpeningTrace{};
 bool bookAdvanceTraceInstalled{};
+bool bookQueueFallback{};
 bool bookTimingEnabled{};
 bool bookDeferredEnabled{};
+bool lockDeferredEnabled{};
+std::uintptr_t lockOpeningIdentity{};  // Native UI message locks only.
 unsigned bookTimingSamples{};
 
 double bookElapsedMilliseconds() noexcept {
@@ -192,13 +198,19 @@ void __declspec(noinline) dispatchClose(EventSource* source, const RE::MenuOpenC
         const auto* ui = lockedUi(GetCurrentThreadId());
         if (ui && ui == registeredUi && source == static_cast<EventSource*>(registeredUi)) {
             finishBookOpeningTrace(*ui, *event);
+            if (lockOpeningIdentity && !std::strcmp(event->menuName.c_str(), lockpicking.name) &&
+                offStack(*ui, reinterpret_cast<const RE::IMenu*>(lockOpeningIdentity)))
+                lockOpeningIdentity = 0;
             for (auto* target : targets) {
                 if (!target->openedIdentity || std::strcmp(event->menuName.c_str(), target->name)) continue;
                 // Native removal already consumed the pause bit. Resolve the cache
                 // afresh while both native locks are held, before dispatch can reenter.
                 const auto result = restoreCached(*target, *ui, *event);
                 if (result != CloseAction::keepWatching) {
-                    if (target == &container) followerOpeningIdentity = 0;
+                    if (target == &container) {
+                        followerOpeningIdentity = 0;
+                        followerTradeOwnsContext.store(false, std::memory_order_release);
+                    }
                     target->openedIdentity = 0;
                 }
                 if (target->closeSamples++ < 12) {
@@ -321,6 +333,11 @@ struct LockTrace {
     float lockAngle;
 };
 
+bool onNativeMainThread(DWORD thread) noexcept {
+    const auto* engine = *reinterpret_cast<void* const*>(image + 0x2feb7a0);
+    return engine && thread && traceRead<DWORD>(engine, 0x20) == thread;
+}
+
 LockTrace readLockTrace(const void* menu) noexcept {
     // LockpickingMenu VR runtime data begins at +0x58.
     return {traceRead<unsigned char>(menu, 0x118), traceRead<float>(menu, 0xec), traceRead<float>(menu, 0xf0)};
@@ -373,7 +390,8 @@ RE::UI_MESSAGE_RESULTS traceMenuProcess(Process original, RE::IMenu* menu, RE::U
     }
 }
 
-void releaseBookPause(RE::IMenu* menu, RE::UIMessage& message, RE::UI_MESSAGE_RESULTS result) noexcept;
+template<Target& target>
+void releaseInitializedPause(RE::IMenu* menu, RE::UIMessage& message, RE::UI_MESSAGE_RESULTS result) noexcept;
 
 template<Target& target>
 __declspec(noinline) RE::UI_MESSAGE_RESULTS bridge(RE::IMenu* menu, RE::UIMessage& message) {
@@ -393,11 +411,12 @@ __declspec(noinline) RE::UI_MESSAGE_RESULTS bridge(RE::IMenu* menu, RE::UIMessag
                 return traceMenuProcess<target>(original, menu, message, caller);
         return original(menu, message);
     }();
-    if constexpr (&target == &book) {
-        if (active.load(std::memory_order_acquire) && bookDeferredEnabled && menu &&
+    if constexpr (&target == &book || &target == &lockpicking) {
+        const bool deferred = &target == &book ? bookDeferredEnabled : lockDeferredEnabled;
+        if (active.load(std::memory_order_acquire) && deferred && menu &&
             caller == image + stackedUpdateReturn && message.type == RE::UI_MESSAGE_TYPE::kUpdate) {
             const auto outgoing = GetLastError();
-            releaseBookPause(menu, message, result);
+            releaseInitializedPause<target>(menu, message, result);
             SetLastError(outgoing);
         }
     }
@@ -435,20 +454,24 @@ __declspec(noinline) RE::UI_MESSAGE_RESULTS bridge(RE::IMenu* menu, RE::UIMessag
                 if (!initialized && target.samples.load(std::memory_order_relaxed) < 12)
                     record(&target == &book ? "Book startup incomplete; stock pause retained\n"
                                            : "Lockpicking startup incomplete; stock pause retained\n");
+                const bool pausedOpening = (before & (pauseBit | onStackBit | freezeBits)) == pauseBit &&
+                    (result == RE::UI_MESSAGE_RESULTS::kHandled || result == RE::UI_MESSAGE_RESULTS::kPassOn);
                 if constexpr (&target == &book) {
-                    const bool measure = bookTimingEnabled && bookTimingSamples < 12;
-                    if (bookAdvanceTraceInstalled && (bookDeferredEnabled || (!initialized && measure)) &&
-                        (before & (pauseBit | onStackBit | freezeBits)) == pauseBit &&
-                        (result == RE::UI_MESSAGE_RESULTS::kHandled || result == RE::UI_MESSAGE_RESULTS::kPassOn)) {
+                    const bool measure = bookAdvanceTraceInstalled && bookTimingEnabled &&
+                                         !initialized && bookTimingSamples < 12;
+                    bookOpeningTrace = {};
+                    if (pausedOpening && (bookDeferredEnabled || measure)) {
                         bookOpeningTrace = {reinterpret_cast<std::uintptr_t>(menu)};
                         bookOpeningTrace.logTiming = measure;
                         if (measure) ++bookTimingSamples;
                     }
-                    // With the deferred option, even a pre-existing texture does
-                    // not substitute for page setup and normal insertion.
+                    // Even a previously allocated texture cannot substitute for
+                    // completed page setup and normal native insertion.
                     ready = initialized && !configuredMenus.bookDeferredUnpause;
                 } else {
-                    ready = initialized;
+                    lockOpeningIdentity = lockDeferredEnabled && pausedOpening
+                        ? reinterpret_cast<std::uintptr_t>(menu) : 0;
+                    ready = false;
                 }
             }
         }
@@ -729,8 +752,9 @@ public:
             if (!std::strcmp(name, container.name)) bit = 4;
             if (bit && event->opening) open.fetch_or(bit, std::memory_order_relaxed);
             if (bit && !event->opening) open.fetch_and(~bit, std::memory_order_relaxed);
-            if (followerInputDiagnostics && (bit == 4 || !std::strcmp(name, "Dialogue Menu")))
-                traceFollowerRouting(*event, source);
+            if (followerRoutingEnabled && (bit == 4 || !std::strcmp(name, "Dialogue Menu") ||
+                followerInputState.load(std::memory_order_relaxed) != FollowerInputState::closed))
+                refreshFollowerRouting(*event, source);
         }
         refreshControllerInput(event ? source : nullptr);
         return RE::BSEventNotifyControl::kContinue;
@@ -769,7 +793,7 @@ private:
         return contexts[stack.size - 1];
     }
 
-    static void traceFollowerRouting(const RE::MenuOpenCloseEvent& event, EventSource* source) noexcept {
+    static void refreshFollowerRouting(const RE::MenuOpenCloseEvent& event, EventSource* source) noexcept {
         if (source != static_cast<EventSource*>(registeredUi) || !active.load(std::memory_order_acquire)) return;
         const auto* ui = lockedUi(GetCurrentThreadId());
         if (!ui || ui != registeredUi) return;
@@ -783,16 +807,28 @@ private:
         }
         const auto state = !trade ? FollowerInputState::closed :
                           dialogue ? FollowerInputState::dialogueAndTrade : FollowerInputState::trade;
-        if (followerInputState.exchange(state, std::memory_order_acq_rel) == state) return;
-        static unsigned transitions{};
-        if (transitions++ >= 16) return;
-        char line[192]{};
         const auto outgoing = GetLastError();
+        const auto context = trade ? installedInputContext() : ~0u;
+        const auto itemContext = static_cast<unsigned>(RE::UserEvents::INPUT_CONTEXT_ID::kItemMenu);
+        followerTradeOwnsContext.store(state == FollowerInputState::dialogueAndTrade &&
+                                       !ui->numPausesGame && trade->inputContext.underlying() == itemContext &&
+                                       context == itemContext, std::memory_order_release);
+        if (followerInputState.exchange(state, std::memory_order_acq_rel) == state || !followerInputDiagnostics) {
+            SetLastError(outgoing);
+            return;
+        }
+        static unsigned transitions{};
+        if (transitions >= 16) {
+            SetLastError(outgoing);
+            return;
+        }
+        ++transitions;
+        char line[192]{};
         std::snprintf(line, sizeof(line),
                       "Follower input state=%u event=%s opening=%u pauses=%u trade_context=%u dialogue_context=%u stack_top=%u\n",
                       unsigned(state), event.menuName.c_str(), unsigned(event.opening), ui->numPausesGame,
                       trade ? trade->inputContext.underlying() : ~0u,
-                      dialogue ? dialogue->inputContext.underlying() : ~0u, installedInputContext());
+                      dialogue ? dialogue->inputContext.underlying() : ~0u, context);
         record(line);
         SetLastError(outgoing);
     }
@@ -924,6 +960,55 @@ bool controllerInputAllowed(ControllerResume& resume, const InputEvent& event, b
 
 bool priorityActive() noexcept {
     return controllerPriorityInstalled.load(std::memory_order_acquire) && active.load(std::memory_order_acquire);
+}
+
+using MenuInput = RE::BSEventNotifyControl (*)(void*, InputEvent* const*, RE::BSTEventSource<InputEvent*>*);
+std::atomic<MenuInput> dialogueMenuInput{};
+const MenuInput* dialogueContinuation{};
+constexpr std::uintptr_t menuInputSlot = 0x173c550;
+constexpr std::uintptr_t menuInputNative = 0x8d3bf0;
+
+bool controllerOnlyBatch(const InputEvent* event) noexcept {
+    unsigned remaining = 64;
+    if (!event) return false;
+    for (; event && remaining; event = event->next, --remaining)
+        if (!controllerDevice(static_cast<unsigned>(event->GetDevice()))) return false;
+    return !event;
+}
+
+RE::BSEventNotifyControl routeFollowerMenuInput(void* controls, InputEvent* const* events,
+                                                RE::BSTEventSource<InputEvent*>* source) {
+    const auto original = dialogueMenuInput.load(std::memory_order_acquire);
+    const auto stock = reinterpret_cast<MenuInput>(image + menuInputNative);
+    if (priorityActive() && dialogueTradeInstalled && currentInputBatch && hasMenuFocus(controllerFocus.load(std::memory_order_acquire)) &&
+        followerTradeOwnsContext.load(std::memory_order_acquire) && *dialogueContinuation == stock &&
+        events && controllerOnlyBatch(*events)) {
+        return stock(controls, events, source);
+    }
+    return original(controls, events, source);
+}
+
+bool installDialogueTradeRouting() noexcept {
+    const auto module = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(L"DialogueMovementEnabler.dll"));
+    if (!module || !rangeMatches(image + menuInputNative, traceCode8d3bf0, sizeof(traceCode8d3bf0))) return false;
+    // Qualified VR build of DME v2.3.0. Its entire relocation-free wrapper
+    // only rewrites input before forwarding to its saved MenuControls sink.
+    const auto entry = reinterpret_cast<MenuInput>(module + 0x23230);
+    const auto* continuation = reinterpret_cast<const MenuInput*>(module + 0xd8330);
+    const auto stock = reinterpret_cast<MenuInput>(image + menuInputNative);
+    auto& slot = *reinterpret_cast<MenuInput*>(image + menuInputSlot);
+    if (std::atomic_ref<MenuInput>(slot).load() != entry) return false;
+    std::array<unsigned char, 0x1dc9> code{};
+    MenuInput saved{};
+    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(entry), code.data(), code.size(), nullptr) ||
+        !ReadProcessMemory(GetCurrentProcess(), continuation, &saved, sizeof(saved), nullptr) || saved != stock)
+        return false;
+    std::uint64_t fingerprint = 14695981039346656037ull;
+    for (const auto byte : code) fingerprint = (fingerprint ^ byte) * 1099511628211ull;
+    if (fingerprint != 0xcd8ead70f32bf20dull) return false;
+    dialogueContinuation = continuation;
+    dialogueMenuInput.store(entry, std::memory_order_release);
+    return exchangePointer(slot, entry, &routeFollowerMenuInput);
 }
 
 struct FollowerInputSample {
@@ -1359,39 +1444,48 @@ const RE::UI* idleMovieUi(DWORD thread) noexcept {
 bool queueEmpty(RE::UIMessageQueue& queue) noexcept;
 bool recognizedQueue(const RE::UIMessageQueue& queue) noexcept;
 
-bool currentBook(const RE::UI& ui, const RE::IMenu* menu) noexcept {
-    return ui.numPausesGame == 1 && bookOpeningTrace.identity == reinterpret_cast<std::uintptr_t>(menu) &&
-           bookOpeningTrace.shown != BookClock::time_point{} && !book.openedIdentity &&
-           traceRead<std::uintptr_t>(menu, 0) == image + bookVtable &&
+bool currentPausedOpening(const RE::UI& ui, const RE::IMenu* menu, const Target& target,
+                          std::uintptr_t identity) noexcept {
+    return ui.numPausesGame == 1 && identity == reinterpret_cast<std::uintptr_t>(menu) &&
+           !target.openedIdentity && traceRead<std::uintptr_t>(menu, 0) == image + target.vtable &&
            menu->menuFlags.all(RE::IMenu::Flag::kOnStack, RE::IMenu::Flag::kPausesGame) && !offStack(ui, menu);
 }
 
-void releaseBookPause(RE::IMenu* menu, RE::UIMessage& message, RE::UI_MESSAGE_RESULTS result) noexcept {
-    if (message.data || result != RE::UI_MESSAGE_RESULTS::kHandled || !ownsCloseCall() || !ownsTarget<book>()) return;
-    const auto* ui = lockedUi(GetCurrentThreadId());
-    if (!ui || ui != registeredUi || !bookOpeningTrace.updateRequested || !currentBook(*ui, menu) ||
-        !bookCanRelease(menu->menuFlags.underlying(), ui->numPausesGame,
-                        traceRead<void*>(menu, 0x80) != nullptr, traceRead<unsigned char>(menu, 0xa6) == 1)) return;
+template<Target& target>
+void releaseInitializedPause(RE::IMenu* menu, RE::UIMessage& message, RE::UI_MESSAGE_RESULTS result) noexcept {
+    if (message.data || result != RE::UI_MESSAGE_RESULTS::kHandled || !ownsCloseCall() || !ownsTarget<target>()) return;
+    const auto thread = GetCurrentThreadId();
+    const auto* ui = lockedUi(thread);
+    const auto identity = &target == &book ? bookOpeningTrace.identity : lockOpeningIdentity;
+    if (!ui || ui != registeredUi || !currentPausedOpening(*ui, menu, target, identity)) return;
+    const auto flags = menu->menuFlags.underlying();
+    const bool ready = [&] {
+        if constexpr (&target == &book)
+            return bookCanRelease(flags, ui->numPausesGame, traceRead<void*>(menu, 0x80) != nullptr,
+                                  traceRead<unsigned char>(menu, 0xa6) == 1);
+        else
+            return lockCanRelease(flags, ui->numPausesGame, onNativeMainThread(thread), readLockTrace(menu).initialized == 1);
+    }();
     const auto& name = message.menu;
-    if (std::strcmp(name.c_str(), book.name) != 0) return;
+    if (!ready || std::strcmp(name.c_str(), target.name) != 0) return;
     const auto found = ui->menuMap.find(name);
     if (found == ui->menuMap.end() || found->second.menu.get() != menu ||
         !rangeMatches(image + nativePauseSetter, traceCodef1bf80, sizeof(traceCodef1bf80))) return;
 
-    // Publish ownership before the setter emits MenuModeChange. Reentrant
-    // close can then retire the same opening through the normal close bridge.
-    const auto identity = bookOpeningTrace.identity;
-    book.openedIdentity = identity;
+    // Native bookkeeping emits MenuModeChange. Publish ownership first so a
+    // reentrant close can restore the cached flag through the close bridge.
+    target.openedIdentity = identity;
     using SetPause = void (*)(RE::UI*, const RE::BSFixedString&, bool);
     reinterpret_cast<SetPause>(image + nativePauseSetter)(registeredUi, name, false);
-    if (book.openedIdentity == identity) {
+    if (target.openedIdentity == identity) {
         if (menu->menuFlags.all(RE::IMenu::Flag::kPausesGame)) {
-            book.openedIdentity = 0;
+            target.openedIdentity = 0;
             return;
         }
         stickTraceMenus.refreshControllerInput(static_cast<EventSource*>(registeredUi));
     }
-    record("Book released native pause after page setup\n");
+    record(&target == &book ? "Book released native pause after page setup\n"
+                           : "Lockpicking released native pause after main-thread setup\n");
 }
 
 void __declspec(noinline) traceBookAdvance(RE::IMenu* menu, float interval, std::uint32_t currentTime) {
@@ -1421,8 +1515,8 @@ void __declspec(noinline) traceBookAdvance(RE::IMenu* menu, float interval, std:
                 bookOpeningTrace.advanced = true;
                 bookOpeningTrace.textureReady = snapshot.texture != 0;
             }
-            if (bookDeferredEnabled && !messageUi && !bookOpeningTrace.updateRequested &&
-                ownsCloseCall() && ownsTarget<book>() && currentBook(*ui, menu)) {
+            if (bookQueueFallback && !messageUi && !bookOpeningTrace.updateRequested &&
+                ownsCloseCall() && ownsTarget<book>() && currentPausedOpening(*ui, menu, book, bookOpeningTrace.identity)) {
                 auto* queue = RE::UIMessageQueue::GetSingleton();
                 // Wait for the queue to drain. A normal Update has no payload
                 // or identity. Release still requires the current opening.
@@ -1630,10 +1724,16 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
     const bool wantsPriority = settings.menuControllerPriority && settings.any();
     followerInputDiagnostics = settings.menuDiagnostics && settings.followerGear && wantsPriority;
     const bool priority = wantsPriority && installControllerPriority(chainForeign);
-    if (priority && followerInputDiagnostics) {
+    if (priority && settings.followerGear) {
         followerContextVerified = matchesTraceRanges(followerContextRanges);
-        record(followerContextVerified ? "Follower input and context observation enabled\n"
-                                       : "Follower input observation enabled; context stack bytes differ\n");
+        dialogueTradeInstalled = chainForeign && followerContextVerified && installDialogueTradeRouting();
+        followerRoutingEnabled = dialogueTradeInstalled || followerInputDiagnostics;
+        if (followerInputDiagnostics)
+            record(followerContextVerified ? "Follower input and context observation enabled\n"
+                                           : "Follower input observation enabled; context stack bytes differ\n");
+        if (chainForeign && GetModuleHandleW(L"DialogueMovementEnabler.dll"))
+            record(dialogueTradeInstalled ? "Follower trade can take controller input from verified dialogue remapping\n"
+                                   : "Follower trade: installed dialogue input chain was not qualified\n");
     }
     const bool observeJump = diagnose && publishTrace(jumpThumbstickSlot, jumpThumbstickCode, &observePlayerStick<true>);
     const bool observeSneak = diagnose && publishTrace(sneakThumbstickSlot, sneakThumbstickCode, &observePlayerStick<false>);
@@ -1719,6 +1819,13 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
         record("Lockpicking initialization contract differs; Lockpicking stays stock\n");
     else
         publishVerified.operator()<lockpicking>(settings.lockpicking, lockpickingFlags);
+    if (lockpicking.installed) {
+        const Range setter{nativePauseSetter, traceCodef1bf80};
+        lockDeferredEnabled = matchesTraceRanges(traceDispatchRanges) && matchesTraceRanges(lockDeferredRanges) &&
+                              matchesTraceRanges({&setter, 1});
+        record(lockDeferredEnabled ? "Lockpicking native setup handoff armed\n"
+                                   : "Lockpicking setup handoff refused; stock pause retained\n");
+    }
     if ((diagnose || settings.bookDeferredUnpause) && book.installed) {
         constexpr Range movieContext[]{{0xF1B45C, closeCodef1b45c}, {0xF1B68E, closeCodef1b68e},
                                        {movieAdvance, closeCodef2a440}};
@@ -1728,15 +1835,15 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
         constexpr Range bookQueueContext[]{{nativeQueueAdd, closeCode175a10}, {0xf1f210, closeCodef1f210},
                                            {0xf1f260, closeCodef1f260}, {0xf1e640, closeCodef1e640},
                                            {0xf1e6b0, closeCodef1e6b0}};
-        const bool deferred = settings.bookDeferredUnpause &&
-            book.original.load(std::memory_order_acquire) == reinterpret_cast<Process>(image + bookProcess) &&
-            matchesTraceRanges(traceDispatchRanges) && matchesTraceRanges(bookDeferredRanges) &&
-            matchesTraceRanges(bookQueueContext);
-        bookAdvanceTraceInstalled = (diagnose || deferred) && matchesTraceRanges(movieContext) &&
+        // Qualification is on the native handler and the observed object after
+        // the installed chain returns. The first callback can be another mod.
+        bookDeferredEnabled = settings.bookDeferredUnpause && matchesTraceRanges(traceDispatchRanges) &&
+                              matchesTraceRanges(bookDeferredRanges);
+        bookQueueFallback = bookDeferredEnabled && matchesTraceRanges(bookQueueContext);
+        bookAdvanceTraceInstalled = (diagnose || bookQueueFallback) && matchesTraceRanges(movieContext) &&
                                     matchesTraceRanges(stickOwnershipRanges) &&
                                     publishTrace(bookAdvanceSlot, bookAdvanceCode, &traceBookAdvance);
         bookTimingEnabled = diagnose && bookAdvanceTraceInstalled;
-        bookDeferredEnabled = deferred && bookAdvanceTraceInstalled;
         if (diagnose)
             record(bookTimingEnabled ? "Book native AdvanceMovie timing installed\n"
                                      : "Book timing refused: native movie ownership or slot differs\n");

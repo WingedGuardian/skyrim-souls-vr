@@ -21,6 +21,12 @@ int main() {
     check(!bookCanRelease(bookFlags, 0, true, true), "missing native pause cannot release");
     check(!bookCanRelease(bookFlags, 2, true, true), "paused parent cannot release");
     check(!bookCanRelease(bookFlags | freezeBits, 1, true, true), "unrecognized Book freeze state cannot release");
+    constexpr auto lockFlags = 0x1c1u;
+    check(lockCanRelease(lockFlags, 1, true, true), "post-setup main-thread Lockpicking Update can release");
+    check(!lockCanRelease(lockFlags, 1, false, true), "Lockpicking worker cannot release");
+    check(!lockCanRelease(lockFlags, 1, true, false), "Lockpicking startup retains pause");
+    check(!lockCanRelease(lockFlags, 2, true, true), "Lockpicking cannot release another menu's pause");
+    check(!lockCanRelease(lockFlags & ~onStackBit, 1, true, true), "cached Lockpicking menu cannot release");
     const auto acquired = updateMenuFocus(0, true);
     const auto released = updateMenuFocus(acquired, false);
     check(!menuOwnsBatch(0, 0), "world input belongs to gameplay");
