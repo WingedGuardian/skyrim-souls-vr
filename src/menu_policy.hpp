@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <string_view>
@@ -98,6 +99,44 @@ constexpr Decision applyShow(std::uint32_t& flags, unsigned message, unsigned re
     flags &= ~pauseBit;
     return Decision::changed;
 }
+
+constexpr unsigned journalTabKey(std::string_view action) noexcept {
+    if (action == "Tab Left") return 0x65;
+    if (action == "Tab Right") return 0x68;
+    return 0;
+}
+
+struct JournalTabs {
+    struct Tap {
+        unsigned key;
+        std::uint64_t at;
+    };
+    std::array<Tap, 8> taps{};
+    std::uintptr_t opening{};
+    std::size_t count{};
+
+    void reset(std::uintptr_t next = 0) noexcept {
+        opening = next;
+        count = 0;
+    }
+
+    bool post(std::uintptr_t identity, unsigned key, std::uint64_t now) noexcept {
+        if (!identity || identity != opening || !key || count == taps.size()) return false;
+        taps[count++] = {key, now};
+        return true;
+    }
+
+    unsigned take(std::uintptr_t identity, std::uint64_t now) noexcept {
+        if (!identity || identity != opening) return 0;
+        while (count) {
+            const auto tap = taps[0];
+            for (std::size_t i = 1; i < count; ++i) taps[i - 1] = taps[i];
+            --count;
+            if (now - tap.at <= 250) return tap.key;
+        }
+        return 0;
+    }
+};
 
 constexpr bool journalProbeDesktop(std::wstring_view name) noexcept {
     constexpr std::wstring_view prefix = L"CodexVR_";

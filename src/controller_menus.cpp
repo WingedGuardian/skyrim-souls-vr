@@ -1,8 +1,10 @@
 #include <SKSE/Impl/PCH.h>
 #include <SKSE/SKSE.h>
+#include <RE/B/BSModelDB.h>
 #include <RE/B/ButtonEvent.h>
 #include <RE/I/IMenu.h>
 #include <RE/I/IUIMessageData.h>
+#include <RE/L/LockpickingMenu.h>
 #include <RE/P/PlayerCharacter.h>
 #include <RE/P/PlayerInputHandler.h>
 #include <RE/T/ThumbstickEvent.h>
@@ -143,6 +145,17 @@ bool bookDeferredEnabled{};
 bool lockDeferredEnabled{};
 std::uintptr_t lockOpeningIdentity{};  // Native UI message locks only.
 unsigned bookTimingSamples{};
+SRWLOCK journalTabsLock = SRWLOCK_INIT;
+JournalTabs journalTabs;
+bool journalTabHandoff{};
+std::atomic<unsigned> journalTabDeliveries{};
+std::atomic_flag journalTabPhaseSeen{};
+
+void resetJournalTabs(std::uintptr_t identity = 0) noexcept {
+    AcquireSRWLockExclusive(&journalTabsLock);
+    journalTabs.reset(identity);
+    ReleaseSRWLockExclusive(&journalTabsLock);
+}
 
 double bookElapsedMilliseconds() noexcept {
     return std::chrono::duration<double, std::milli>(BookClock::now() - bookOpeningTrace.shown).count();
@@ -211,6 +224,7 @@ void __declspec(noinline) dispatchClose(EventSource* source, const RE::MenuOpenC
                         followerOpeningIdentity = 0;
                         followerTradeOwnsContext.store(false, std::memory_order_release);
                     }
+                    if (target == &journal && journalTabHandoff) resetJournalTabs();
                     target->openedIdentity = 0;
                 }
                 if (target->closeSamples++ < 12) {
@@ -506,7 +520,10 @@ __declspec(noinline) RE::UI_MESSAGE_RESULTS bridge(RE::IMenu* menu, RE::UIMessag
                 }
             }
             menu->menuFlags.reset(RE::IMenu::Flag::kPausesGame);
-            if constexpr (&target == &journal) menu->menuFlags.reset(RE::IMenu::Flag::kFreezeFrameBackground);
+            if constexpr (&target == &journal) {
+                if (journalTabHandoff) resetJournalTabs(target.openedIdentity);
+                menu->menuFlags.reset(RE::IMenu::Flag::kFreezeFrameBackground);
+            }
         }
         if (target.samples.fetch_add(1, std::memory_order_relaxed) < 12) {
             char line[256]{};
@@ -634,29 +651,49 @@ std::atomic<unsigned> journalButtonSamples{};
 std::atomic<bool> traceJournalInput{};
 
 template<class Event>
-bool observeJournalInput(RE::MenuEventHandler* handler, Event* event) {
+bool __declspec(noinline) observeJournalInput(RE::MenuEventHandler* handler, Event* event) {
     const auto original = originalJournalInput<Event>.load(std::memory_order_acquire);
-    if (!traceJournalInput.load(std::memory_order_acquire) || !event ||
-        event->GetEventType() != RE::INPUT_EVENT_TYPE::kButton ||
-        journalButtonSamples<Event>.fetch_add(1, std::memory_order_relaxed) >= 64)
+    const bool trace = traceJournalInput.load(std::memory_order_acquire);
+    bool handoff{};
+    if constexpr (std::is_same_v<Event, RE::InputEvent>) {
+        const auto caller = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
+        handoff = caller == image + 0x8d56ac && active.load(std::memory_order_acquire) && journalTabHandoff;
+    }
+    if ((!trace && !handoff) || !event || event->GetEventType() != RE::INPUT_EVENT_TYPE::kButton)
         return original(handler, event);
 
     const auto jobs = servingThreadState();
     const auto result = original(handler, event);
     const auto outgoing = GetLastError();
     const auto* button = static_cast<const RE::ButtonEvent*>(event);
+    bool posted{};
+    if (handoff && !result && jobs == 1 && button->IsDown()) {
+        const auto device = static_cast<unsigned>(button->GetDevice());
+        const auto key = device >= 3 && device <= 8 ? journalTabKey(button->QUserEvent().c_str()) : 0;
+        if (key) {
+            // The RTTI locator for the VR Journal input subobject specifies +0x40.
+            const auto identity = reinterpret_cast<std::uintptr_t>(handler) - 0x40;
+            AcquireSRWLockExclusive(&journalTabsLock);
+            posted = journalTabs.post(identity, key, GetTickCount64());
+            ReleaseSRWLockExclusive(&journalTabsLock);
+        }
+    }
+    if (!trace || journalButtonSamples<Event>.fetch_add(1, std::memory_order_relaxed) >= 64) {
+        SetLastError(outgoing);
+        return result;
+    }
     char line[192]{};
     std::snprintf(line, sizeof(line),
-                  "Journal input %s tid=%lu jobs=%d device=%u id=%u down=%u up=%u action=\"%.48s\" result=%u\n",
+                  "Journal input %s tid=%lu jobs=%d device=%u id=%u down=%u up=%u action=\"%.42s\" result=%u queued=%u\n",
                   std::is_same_v<Event, RE::InputEvent> ? "CanProcess" : "ProcessButton", GetCurrentThreadId(), jobs,
                   static_cast<unsigned>(button->GetDevice()), button->GetIDCode(), unsigned(button->IsDown()),
-                  unsigned(button->IsUp()), button->QUserEvent().c_str(), unsigned(result));
+                  unsigned(button->IsUp()), button->QUserEvent().c_str(), unsigned(result), unsigned(posted));
     record(line);
     SetLastError(outgoing);
     return result;
 }
 
-bool installJournalInputTrace() noexcept {
+bool installJournalInputHooks(bool trace) noexcept {
     // Journal shares the serving-thread predicate recorded by the Book contract.
     constexpr auto predicate = bookTraceRanges[1];
     if (!rangeMatches(image + predicate.rva, predicate.bytes.data(), predicate.bytes.size()) ||
@@ -686,7 +723,7 @@ bool installJournalInputTrace() noexcept {
             exchangePointer(admitSlot, &observeJournalInput<RE::InputEvent>, admit);
         return false;
     }
-    traceJournalInput.store(true, std::memory_order_release);
+    traceJournalInput.store(trace, std::memory_order_release);
     return true;
 }
 
@@ -766,7 +803,7 @@ public:
         const auto* ui = lockedUi(GetCurrentThreadId());
         if (ui && ui == registeredUi)
             controllerFocus.store(updateMenuFocus(controllerFocus.load(std::memory_order_relaxed),
-                                                 ownsControllerInput(*ui)), std::memory_order_release);
+                                                 focusedMenu(*ui) != nullptr), std::memory_order_release);
     }
 
     std::atomic<unsigned> open{};
@@ -849,7 +886,8 @@ private:
         }
     }
 
-    static bool ownsControllerInput(const RE::UI& ui) noexcept {
+public:
+    static const RE::IMenu* focusedMenu(const RE::UI& ui) noexcept {
         // The verified stock insertion orders the stack by depth, with the
         // winning menu at the back. HUD-style overlays can leave context alone.
         for (auto index = ui.menuStack.size(); index;) {
@@ -859,10 +897,10 @@ private:
             if (std::any_of(targets.begin(), targets.end(), [identity](const Target* target) {
                     return target->openedIdentity == identity;
                 }))
-                return true;
-            if (menu->UsesMenuContext()) return true;
+                return menu;
+            if (menu->UsesMenuContext()) return menu;
         }
-        return false;
+        return nullptr;
     }
 };
 
@@ -1147,6 +1185,68 @@ bool executableInputDestination(std::uintptr_t address) noexcept {
     return (region.Protect & executable) != 0;
 }
 
+bool matchesExcept(Range range, std::uintptr_t field, std::size_t width) noexcept {
+    if (field < range.rva) return false;
+    const auto offset = field - range.rva;
+    if (offset > range.bytes.size() || width > range.bytes.size() - offset) return false;
+    return rangeMatches(image + range.rva, range.bytes.data(), offset) &&
+           rangeMatches(image + field + width, range.bytes.data() + offset + width,
+                        range.bytes.size() - offset - width);
+}
+
+std::uintptr_t readCallTarget(std::uintptr_t call) noexcept {
+    std::int32_t displacement{};
+    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(call + 1),
+                           &displacement, sizeof(displacement), nullptr)) return 0;
+    return call + 5 + displacement;
+}
+
+bool moduleOwnsCallTarget(std::uintptr_t target, HMODULE module) noexcept {
+    if (!module || !executableInputDestination(target)) return false;
+    HMODULE owner{};
+    constexpr auto flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    if (GetModuleHandleExW(flags, reinterpret_cast<LPCWSTR>(target), &owner)) return owner == module;
+    // Follow only the usual SKSE JMP [RIP] relay. The engine's already installed
+    // call continues to own forwarding; this check does not execute the target.
+    constexpr std::array<unsigned char, 6> indirectJump{0xff, 0x25, 0, 0, 0, 0};
+    if (!rangeMatches(target, indirectJump.data(), indirectJump.size())) return false;
+    std::uintptr_t destination{};
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(target + indirectJump.size()),
+                             &destination, sizeof(destination), nullptr) &&
+           executableInputDestination(destination) &&
+           GetModuleHandleExW(flags, reinterpret_cast<LPCWSTR>(destination), &owner) && owner == module;
+}
+
+bool matchesLockStartup(bool chainForeign) noexcept {
+    if (matchesTraceRanges(lockpickingTraceRanges)) return true;
+    constexpr std::uintptr_t call = 0x8c3f2c;
+    if (!chainForeign || !matchesExcept(lockpickingTraceRanges[0], call + 1, 4) ||
+        !moduleOwnsCallTarget(readCallTarget(image + call), GetModuleHandleW(L"EngineFixes.dll"))) return false;
+    record("Lockpicking initialization preserved the Engine Fixes angle guard\n");
+    return true;
+}
+
+bool matchesBookPresentation(bool chainForeign) noexcept {
+    constexpr std::uintptr_t floatOffset = 0x882350;
+    constexpr std::uintptr_t takeButtonCall = 0x8835ca;
+    constexpr unsigned char observedFloatOffset = 0xb8;
+    const bool updateMatches = matchesTraceRanges({bookPresentationRanges, 1}) ||
+        (chainForeign && matchesExcept(bookPresentationRanges[0], floatOffset, 1) &&
+         rangeMatches(image + floatOffset, &observedFloatOffset, 1));
+    if (!updateMatches) {
+        record("Book deferred release refused at the Update presentation bytes\n");
+        return false;
+    }
+    if (matchesTraceRanges({bookPresentationRanges + 1, 1})) return true;
+    if (!chainForeign || !matchesExcept(bookPresentationRanges[1], takeButtonCall + 1, 4) ||
+        !moduleOwnsCallTarget(readCallTarget(image + takeButtonCall), GetModuleHandleW(L"po3_Tweaks.dll"))) {
+        record("Book deferred release refused at the page setup or Take-button call bytes\n");
+        return false;
+    }
+    record("Book deferred release preserved the Tweaks Take-button hook\n");
+    return true;
+}
+
 InputBatchDispatch currentBatchDispatch(std::uintptr_t site, const InputWord& word, bool chainForeign) noexcept {
     // Preserve CALL's instruction form and its neighbors. Only its already
     // installed rel32 target can differ. The native caller owns the ABI.
@@ -1282,8 +1382,8 @@ bool publishIndividual(bool chainForeign) noexcept {
 
 
 template<Target& target>
-void installProcessTrace(bool unpause, std::span<const Range> ranges, bool chainForeign) noexcept {
-    const bool enabled = matchesTraceRanges(traceDispatchRanges) && matchesTraceRanges(ranges) &&
+void installProcessTrace(bool unpause, bool nativeMatches, bool chainForeign) noexcept {
+    const bool enabled = nativeMatches && matchesTraceRanges(traceDispatchRanges) &&
         (unpause || (bindOriginal(target, chainForeign) && exchangeSlot(target, target.original.load(), &bridge<target>)));
     target.traceProcess.store(enabled, std::memory_order_relaxed);
     char line[112]{};
@@ -1463,8 +1563,12 @@ void releaseInitializedPause(RE::IMenu* menu, RE::UIMessage& message, RE::UI_MES
         if constexpr (&target == &book)
             return bookCanRelease(flags, ui->numPausesGame, traceRead<void*>(menu, 0x80) != nullptr,
                                   traceRead<unsigned char>(menu, 0xa6) == 1);
-        else
-            return lockCanRelease(flags, ui->numPausesGame, onNativeMainThread(thread), readLockTrace(menu).initialized == 1);
+        else {
+            const auto& lock = static_cast<const RE::LockpickingMenu*>(menu)->GetRuntimeData();
+            const bool initialized = lock.init3DElements && lock.lockpickShiv && lock.pickModel &&
+                                     lock.lockpickShiv->data && lock.pickModel->data;
+            return lockCanRelease(flags, ui->numPausesGame, onNativeMainThread(thread), initialized);
+        }
     }();
     const auto& name = message.menu;
     if (!ready || std::strcmp(name.c_str(), target.name) != 0) return;
@@ -1526,6 +1630,52 @@ void __declspec(noinline) traceBookAdvance(RE::IMenu* menu, float interval, std:
                                                 RE::UI_MESSAGE_TYPE, RE::IUIMessageData*);
                     reinterpret_cast<AddMessage>(image + nativeQueueAdd)(
                         queue, RE::BSFixedString(book.name), RE::UI_MESSAGE_TYPE::kUpdate, nullptr);
+                }
+            }
+        }
+    }
+    SetLastError(outgoing);
+}
+
+void __declspec(noinline) advanceJournalTabs(RE::IMenu* menu, float interval, std::uint32_t currentTime) {
+    const auto caller = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
+    reinterpret_cast<Advance>(image + journalAdvanceCode.rva)(menu, interval, currentTime);
+    const auto outgoing = GetLastError();
+    const auto thread = GetCurrentThreadId();
+    if (active.load(std::memory_order_acquire) && journalTabHandoff && menu &&
+        caller == image + movieAdvanceReturn && onNativeMainThread(thread) && servingThreadState() == 0) {
+        const auto* ui = idleMovieUi(thread);
+        const auto identity = reinterpret_cast<std::uintptr_t>(menu);
+        if (ui && ui == registeredUi && ui->numPausesGame == 0 && journal.openedIdentity == identity &&
+            ownsTarget<journal>() && advanceSlot(journal) == &advanceJournalTabs &&
+            traceRead<std::uintptr_t>(menu, 0) == image + journalVtable && menu->uiMovie &&
+            StickTraceMenus::focusedMenu(*ui) == menu) {
+            // This is the same interned menu name and input pool read by the
+            // stock Journal button handler at 0x92ec61 through 0x92ec74.
+            const auto& name = *reinterpret_cast<const RE::BSFixedString*>(identity + 0x38);
+            auto* pool = *reinterpret_cast<void* const*>(image + 0x3013620);
+            auto* queue = RE::UIMessageQueue::GetSingleton();
+            if (!std::strcmp(name.c_str(), journal.name) && pool && traceRead<unsigned>(pool, 4) <= 30 &&
+                queue && recognizedQueue(*queue) && queueEmpty(*queue)) {
+                if (!journalTabPhaseSeen.test_and_set(std::memory_order_relaxed))
+                    record("Journal observed its input delivery phase on the native main thread\n");
+                AcquireSRWLockExclusive(&journalTabsLock);
+                const auto key = journalTabs.take(identity, GetTickCount64());
+                ReleaseSRWLockExclusive(&journalTabsLock);
+                if (key) {
+                    using MakeKey = void* (*)(void*, unsigned, unsigned, unsigned, unsigned, bool);
+                    using SendKey = void (*)(const RE::BSFixedString*, void*);
+                    const auto make = reinterpret_cast<MakeKey>(image + 0xf375b0);
+                    const auto send = reinterpret_cast<SendKey>(image + 0xf209a0);
+                    auto* down = make(pool, 5, key, 0, 0, false);
+                    auto* up = make(pool, 6, key, 0, 0, false);
+                    if (down && up) {
+                        send(&name, down);
+                        send(&name, up);
+                        if (journalTabDeliveries.fetch_add(1, std::memory_order_relaxed) < 32)
+                            record(key == 0x65 ? "Journal queued Tab Left in the native UI on Main\n"
+                                               : "Journal queued Tab Right in the native UI on Main\n");
+                    }
                 }
             }
         }
@@ -1707,15 +1857,16 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
 #endif
     registeredUi = *reinterpret_cast<RE::UI* const*>(image + 0x1F83200);
     if (!registeredUi) { record("UI unavailable at DataLoaded\n"); return; }
-    if (settings.journalInputTrace) {
-        record(onJournalProbeDesktop() && installJournalInputTrace()
-                   ? "Journal input trace enabled for native admission and button dispatch\n"
-                   : "Journal input trace refused; stock input retained\n");
-    }
+    const bool journalInputHooks = (settings.journalInputTrace || settings.journalBrowseExperiment) &&
+                                   onJournalProbeDesktop() && installJournalInputHooks(settings.journalInputTrace);
+    if (settings.journalInputTrace)
+        record(journalInputHooks ? "Journal input trace enabled for native admission and button dispatch\n"
+                                 : "Journal input trace refused; stock input retained\n");
     const bool diagnose = settings.menuDiagnostics && onJournalProbeDesktop();
+    const bool lockInitialization = (settings.lockpicking || diagnose) && matchesLockStartup(chainForeign);
     if (diagnose) {
-        installProcessTrace<book>(settings.book, bookTraceRanges, chainForeign);
-        installProcessTrace<lockpicking>(settings.lockpicking, lockpickingTraceRanges, chainForeign);
+        installProcessTrace<book>(settings.book, matchesTraceRanges(bookTraceRanges), chainForeign);
+        installProcessTrace<lockpicking>(settings.lockpicking, lockInitialization, chainForeign);
         record(publishTrace(lockpickingThumbstickSlot, lockpickingThumbstickCode, &observeLockInput)
                    ? "Lockpicking input trace installed\n" : "Lockpicking input trace refused\n");
     } else if (settings.menuDiagnostics) {
@@ -1815,7 +1966,7 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
         record("Book initialization contract differs; Book stays stock\n");
     else
         publishVerified.operator()<book>(settings.book, bookFlags);
-    if (settings.lockpicking && !matchesTraceRanges(lockpickingTraceRanges))
+    if (settings.lockpicking && !lockInitialization)
         record("Lockpicking initialization contract differs; Lockpicking stays stock\n");
     else
         publishVerified.operator()<lockpicking>(settings.lockpicking, lockpickingFlags);
@@ -1838,7 +1989,7 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
         // Qualification is on the native handler and the observed object after
         // the installed chain returns. The first callback can be another mod.
         bookDeferredEnabled = settings.bookDeferredUnpause && matchesTraceRanges(traceDispatchRanges) &&
-                              matchesTraceRanges(bookDeferredRanges);
+                              matchesTraceRanges(bookDeferredRanges) && matchesBookPresentation(chainForeign);
         bookQueueFallback = bookDeferredEnabled && matchesTraceRanges(bookQueueContext);
         bookAdvanceTraceInstalled = (diagnose || bookQueueFallback) && matchesTraceRanges(movieContext) &&
                                     matchesTraceRanges(stickOwnershipRanges) &&
@@ -1857,6 +2008,13 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
         const bool enabled = onJournalProbeDesktop() && verified && publishIndividual<journal>(false);
         record(enabled ? "Journal Menu enabled for a browse experiment\n"
                        : "Journal Menu browse experiment refused; stock pause retained\n");
+        constexpr Range journalQueue[]{{nativeQueueAdd, closeCode175a10}, {movieAdvance, closeCodef2a440}};
+        journalTabHandoff = enabled && journalInputHooks && matchesTraceRanges(journalTabRanges) &&
+                            matchesTraceRanges(stickOwnershipRanges) && matchesTraceRanges(journalQueue) &&
+                            publishTrace(journalAdvanceSlot, journalAdvanceCode, &advanceJournalTabs);
+        if (enabled)
+            record(journalTabHandoff ? "Journal main-thread tab handoff armed\n"
+                                     : "Journal main-thread tab handoff refused\n");
     }
     if (bookAdvanceTraceInstalled && !menuSinkInstalled) registeredUi->AddEventSink(&stickTraceMenus);
     installDistance();

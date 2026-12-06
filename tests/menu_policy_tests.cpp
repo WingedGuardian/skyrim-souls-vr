@@ -196,6 +196,27 @@ int main() {
         check(applyJournalProbe(flags, 1, 0, mask & 1, mask & 2, mask & 4, mask == 7) == Decision::forwarded
                   && flags == journalStockFlags, "Journal requires all ownership checks and no paused parent");
     }
+    JournalTabs tabs;
+    constexpr std::uintptr_t journalOpening = 400;
+    constexpr auto leftTab = journalTabKey("Tab Left");
+    constexpr auto rightTab = journalTabKey("Tab Right");
+    check(leftTab == 0x65 && rightTab == 0x68 && !journalTabKey("Cancel"), "only the confirmed native tab actions replay");
+    check(!tabs.post(journalOpening, leftTab, 100), "a closed Journal rejects input");
+    tabs.reset(journalOpening);
+    check(!tabs.post(journalOpening + 1, leftTab, 100), "an unrelated receiver cannot enqueue");
+    check(tabs.post(journalOpening, leftTab, 100) && tabs.post(journalOpening, rightTab, 110),
+          "tab presses enter one opening in order");
+    check(!tabs.take(journalOpening + 1, 120), "only that Journal can drain the tab presses");
+    check(tabs.take(journalOpening, 120) == leftTab && tabs.take(journalOpening, 130) == rightTab,
+          "tab presses replay in order");
+    for (unsigned i = 0; i < 8; ++i) check(tabs.post(journalOpening, leftTab, 200), "bounded tab input queue");
+    check(!tabs.post(journalOpening, rightTab, 201), "full input queue does not evict earlier input");
+    check(!tabs.take(journalOpening, 451), "stale tab presses expire without delivery");
+    check(tabs.post(journalOpening, leftTab, 500), "reopened sequence accepts input");
+    tabs.reset();
+    tabs.reset(journalOpening);
+    check(!tabs.take(journalOpening, 501), "same cached Journal does not inherit an earlier opening's input");
+
     unsigned journalFlags = journalStockFlags;
     check(applyJournalProbe(journalFlags, 3, 0, true, true, true, 0) == Decision::forwarded
               && journalFlags == journalStockFlags, "Journal Hide is forwarded unchanged");

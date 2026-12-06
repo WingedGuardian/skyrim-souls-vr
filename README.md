@@ -124,7 +124,14 @@ and scheduling behavior. The old `SuppressJumpAndCrouchInMenus` setting is accep
 preserves an existing executable input-dispatch callback at the verified native call.
 The option defaults off pending headset acceptance.
 
-The headset browse experiment confirmed visible world motion. Face buttons still need a native input fix. The measured Journal admission callback rejected mapped tab events before they reached its button callback. Keep Journal in the full development pass and check tabs, selection, and ordinary closing. Settings, MCM, and save/load/quit remain unqualified. Journal stays paused by default in the distributed INI.
+The headset browse experiment confirmed visible world motion. The measured native input
+callback rejected mapped tab buttons during parallel jobs. The dev handoff queues the
+rejected physical Tab Left or Tab Right press, then sends the same native UI key pair
+from the current Journal's main-thread movie update after the jobs phase. It expires
+old input and clears the queue on close. Check both directions, selection, and ordinary
+closing. Settings, MCM, and save/load/quit remain unqualified. Include Journal unpausing
+in a release only after headset testing verifies tab switching. The distributed INI
+currently keeps Journal paused.
 
 `MenuDiagnostics=1` enables bounded observation of Book and Lockpicking native Show and Update, signed Lockpicking stick input, and the native jump and crouch stick callbacks while Journal, Inventory, or a Container Menu is open. It also requires `ControllerMenus=1` and defaults off. A Book sample records the native startup state and whether a page texture exists. A Lockpicking sample records the current and expected initialization thread, initialization state, and native pick and lock angles. The traces can run with stock or experimental menu flags and forward the original input and message calls. A jump or crouch latch transition shows native handler state and should be compared with visible gameplay. Use the same DLL and controller settings in both comparisons.
 
@@ -140,13 +147,17 @@ It keeps the book's native pause during opening. After a handled native Update, 
 pause is released only when the same stacked book has a page texture, completed page
 setup, and owns the sole pause. A verified movie callback can request a normal Update
 when needed. With foreign chaining enabled, a compatible earlier Book handler can run
-first and forward the update, including the installed powerofthree's Tweaks Book hook.
+first and forward the update, including powerofthree's Tweaks' Book hook. The
+contract verifies the Book Update and setup bodies around the observed presentation
+changes and can preserve the Tweaks Take-button call.
 If the setup or runtime checks cannot complete, the book stays paused. Test appearance,
 page turns, close and reopen, and how long the initial pause feels both for placed
 books and books opened from Inventory.
 
 Lockpicking keeps the startup pause until the original menu completes setup on the
-game's main thread. It then releases only its own pause through the native UI setter.
+game's main thread. With foreign chaining enabled, its check also recognizes the
+Engine Fixes angle guard while leaving that call in place. Both native model handles
+must be ready before the menu releases its own pause through the native UI setter.
 The native minigame still handles pick positioning, tension, breakage, and success.
 Check that a wrong pick position resists opening and the correct position succeeds.
 The native VR tension axis uses its magnitude. The sign of the pick-position axis
