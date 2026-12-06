@@ -24,6 +24,7 @@
 #include "menu_policy.hpp"
 #include "controller_focus.hpp"
 #include "engine_contract.hpp"
+#include "native_contract.hpp"
 
 namespace controllerMenus {
 namespace {
@@ -151,12 +152,9 @@ SRWLOCK journalTabsLock = SRWLOCK_INIT;
 JournalTabs journalTabs;
 bool journalTabHandoff{};
 std::atomic<unsigned> journalTabDeliveries{};
-enum class JournalPhase : unsigned { caller, thread, jobs, locks, focus, pool, queue, ready };
+enum class JournalPhase : unsigned { thread, jobs, locks, focus, pool, queue, ready };
 std::atomic<unsigned> journalPhases{};
-const SKSE::TaskInterface* journalProbeTasks{};
-std::atomic<std::uint64_t> journalProbeOpening{};
-std::atomic<bool> journalProbePending{};
-TraceCadence journalProbeSamples{};
+std::atomic<bool> journalTabsOpen{};
 
 void recordJournalPhase(JournalPhase phase, const char* line) noexcept {
     const auto bit = 1u << static_cast<unsigned>(phase);
@@ -166,9 +164,7 @@ void recordJournalPhase(JournalPhase phase, const char* line) noexcept {
 void resetJournalTabs(std::uintptr_t identity = 0) noexcept {
     AcquireSRWLockExclusive(&journalTabsLock);
     journalTabs.reset(identity);
-    if (journalProbeTasks)
-        journalProbeOpening.store(updateMenuFocus(journalProbeOpening.load(std::memory_order_relaxed), identity != 0),
-                                  std::memory_order_release);
+    journalTabsOpen.store(identity != 0, std::memory_order_release);
     ReleaseSRWLockExclusive(&journalTabsLock);
 }
 
@@ -1120,54 +1116,6 @@ void recordFollowerInput(const FollowerInputSamples& samples, const InputEvent* 
     }
 }
 
-void queueJournalTaskProbe() noexcept {
-    if (!journalProbeTasks) return;
-    const auto opening = journalProbeOpening.load(std::memory_order_acquire);
-    if (!hasMenuFocus(opening)) return;
-
-    // SKSE runs tasks with its queue lock held. Publish from the input batch
-    // only after returning from native subscribers and with neither UI lock owned.
-    const auto thread = GetCurrentThreadId();
-    const auto* cs = reinterpret_cast<const volatile CRITICAL_SECTION*>(image + 0x318B978);
-    const auto* uiLock = reinterpret_cast<const volatile std::uint32_t*>(
-        reinterpret_cast<std::uintptr_t>(registeredUi) + 0x158);
-    if (reinterpret_cast<std::uintptr_t>(cs->OwningThread) == thread || uiLock[0] == thread ||
-        journalProbePending.exchange(true, std::memory_order_acq_rel)) return;
-
-    const auto posted = GetTickCount64();
-    if (!journalProbeSamples.take(posted, 250, 6)) {
-        journalProbePending.store(false, std::memory_order_release);
-        return;
-    }
-    try {
-        journalProbeTasks->AddTask([opening, posted]() noexcept {
-            const auto outgoing = GetLastError();
-            // No native lock acquisition or menu dereference in the SKSE queue.
-            // An earlier opening can never certify a newly opened Journal.
-            if (journalProbeOpening.load(std::memory_order_acquire) == opening) {
-                const auto tid = GetCurrentThreadId();
-                const auto* outer = reinterpret_cast<const volatile CRITICAL_SECTION*>(image + 0x318B978);
-                const auto ui = *reinterpret_cast<const volatile std::uintptr_t*>(image + 0x1F83200);
-                const auto* lock = ui ? reinterpret_cast<const volatile std::uint32_t*>(ui + 0x158) : nullptr;
-                char line[220]{};
-                std::snprintf(line, sizeof(line),
-                              "Journal SKSE task opening=%llu delay_ms=%llu tid=%lu main=%u jobs=%d outer_owner=%llu ui_owner=%lu ui_depth=%lu\n",
-                              static_cast<unsigned long long>(focusGeneration(opening)),
-                              static_cast<unsigned long long>(GetTickCount64() - posted), tid,
-                              unsigned(onNativeMainThread(tid)), servingThreadState(),
-                              static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(outer->OwningThread)),
-                              lock ? static_cast<unsigned long>(lock[0]) : 0ul,
-                              lock ? static_cast<unsigned long>(lock[1]) : 0ul);
-                record(line);
-            }
-            journalProbePending.store(false, std::memory_order_release);
-            SetLastError(outgoing);
-        });
-    } catch (...) {
-        record("Journal SKSE task probe submission failed; further samples disabled\n");
-    }
-}
-
 void sendInputBatch(void* source, InputEvent* const* events) {
     const auto original = originalInputBatch.load(std::memory_order_acquire);
     if (!priorityActive()) return original(source, events);
@@ -1193,7 +1141,6 @@ void sendInputBatch(void* source, InputEvent* const* events) {
                 controllerInputAllowed(controllerResume, *event, true);
         }
     }
-    queueJournalTaskProbe();
     SetLastError(outgoing);
 }
 
@@ -1719,23 +1666,53 @@ void __declspec(noinline) traceBookAdvance(RE::IMenu* menu, float interval, std:
     SetLastError(outgoing);
 }
 
-void deliverJournalTabs(RE::IMenu* menu, std::uintptr_t caller, Advance bridge) {
-    if (caller != image + movieAdvanceReturn)
-        return recordJournalPhase(JournalPhase::caller, "Journal movie Advance observed outside the verified UI caller\n");
+// The native dispatcher acquires the outer message CS before the UI spin
+// lock. Try both in that order without waiting for either lock on Main.
+class JournalUiLock {
+public:
+    JournalUiLock(RE::UI& ui, DWORD thread) noexcept {
+        auto* outer = reinterpret_cast<CRITICAL_SECTION*>(image + 0x318B978);
+        if (reinterpret_cast<std::uintptr_t>(outer->OwningThread) == thread ||
+            !TryEnterCriticalSection(outer)) return;
+        outer_ = outer;
+        static_assert(sizeof(RE::BSSpinLock) == 8);
+        auto* words = reinterpret_cast<volatile LONG*>(&ui.processMessagesLock);
+        if (InterlockedCompareExchange(words + 1, 1, 0) != 0) return;
+        InterlockedExchange(words, static_cast<LONG>(thread));
+        uiLock_ = &ui.processMessagesLock;
+    }
+
+    ~JournalUiLock() {
+        if (uiLock_) uiLock_->Unlock();
+        if (outer_) LeaveCriticalSection(outer_);
+    }
+
+    JournalUiLock(const JournalUiLock&) = delete;
+    JournalUiLock& operator=(const JournalUiLock&) = delete;
+    explicit operator bool() const noexcept { return uiLock_ != nullptr; }
+
+private:
+    CRITICAL_SECTION* outer_{};
+    RE::BSSpinLock* uiLock_{};
+};
+
+void deliverJournalTabs() {
     const auto thread = GetCurrentThreadId();
     if (!onNativeMainThread(thread))
-        return recordJournalPhase(JournalPhase::thread, "Journal movie Advance observed off the main thread\n");
+        return recordJournalPhase(JournalPhase::thread, "Journal frame handoff observed off the main thread\n");
     if (servingThreadState() != 0)
-        return recordJournalPhase(JournalPhase::jobs, "Journal main-thread Advance observed before the jobs phase cleared\n");
-    const auto* ui = idleMovieUi(thread);
-    if (!ui || ui != registeredUi)
-        return recordJournalPhase(JournalPhase::locks, "Journal main-thread Advance lacks the verified idle UI lock\n");
+        return recordJournalPhase(JournalPhase::jobs, "Journal frame handoff observed with jobs active\n");
+    auto* ui = *reinterpret_cast<RE::UI* const*>(image + 0x1F83200);
+    if (!ui || ui != registeredUi) return;
+    const JournalUiLock locks(*ui, thread);
+    if (!locks)
+        return recordJournalPhase(JournalPhase::locks, "Journal frame handoff deferred while the UI locks are busy\n");
 
+    const auto* menu = StickTraceMenus::focusedMenu(*ui);
     const auto identity = reinterpret_cast<std::uintptr_t>(menu);
-    if (ui->numPausesGame != 0 || journal.openedIdentity != identity || !ownsTarget<journal>() ||
-        advanceSlot(journal) != bridge || traceRead<std::uintptr_t>(menu, 0) != image + journalVtable ||
-        !menu->uiMovie || StickTraceMenus::focusedMenu(*ui) != menu)
-        return recordJournalPhase(JournalPhase::focus, "Journal idle UI Advance lacks unpaused Journal input ownership\n");
+    if (!menu || ui->numPausesGame != 0 || journal.openedIdentity != identity || !ownsCloseCall() ||
+        !ownsTarget<journal>() || traceRead<std::uintptr_t>(menu, 0) != image + journalVtable || !menu->uiMovie)
+        return recordJournalPhase(JournalPhase::focus, "Journal frame handoff lacks unpaused Journal input ownership\n");
 
     // This is the same interned name and input pool used by the stock
     // Journal button handler at 0x92ec61 through 0x92ec74.
@@ -1747,7 +1724,7 @@ void deliverJournalTabs(RE::IMenu* menu, std::uintptr_t caller, Advance bridge) 
     if (!queue || !recognizedQueue(*queue) || !queueEmpty(*queue))
         return recordJournalPhase(JournalPhase::queue, "Journal input pool available; waiting for the verified idle UI queue\n");
 
-    recordJournalPhase(JournalPhase::ready, "Journal observed its input delivery phase on the native main thread\n");
+    recordJournalPhase(JournalPhase::ready, "Journal reached the post-join input delivery phase on the native main thread\n");
     AcquireSRWLockExclusive(&journalTabsLock);
     const auto key = journalTabs.take(identity, GetTickCount64());
     ReleaseSRWLockExclusive(&journalTabsLock);
@@ -1767,13 +1744,38 @@ void deliverJournalTabs(RE::IMenu* menu, std::uintptr_t caller, Advance bridge) 
                            : "Journal queued Tab Right in the native UI on Main\n");
 }
 
-void __declspec(noinline) advanceJournalTabs(RE::IMenu* menu, float interval, std::uint32_t currentTime) {
+constexpr std::uintptr_t journalFrameCall = 0x5bb1d0;
+constexpr std::uintptr_t journalFrameCounter = 0xc3eae0;
+
+void __declspec(noinline) afterJournalFrameJoin(void* counter) {
     const auto caller = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
-    reinterpret_cast<Advance>(image + journalAdvanceCode.rva)(menu, interval, currentTime);
+    reinterpret_cast<void (*)(void*)>(image + journalFrameCounter)(counter);
     const auto outgoing = GetLastError();
-    if (active.load(std::memory_order_acquire) && journalTabHandoff && menu)
-        deliverJournalTabs(menu, caller, &advanceJournalTabs);
+    if (caller == image + journalFrameCall + 5 && active.load(std::memory_order_acquire) &&
+        journalTabsOpen.load(std::memory_order_acquire)) deliverJournalTabs();
     SetLastError(outgoing);
+}
+
+bool installJournalFrameHandoff() noexcept try {
+    using soulsInventory::native::contract::lateMain;
+    const Range mainAfterJoin{0x5bb16e, lateMain};
+    const Range mainJoin{0x57cba0, soulsInventory::native::contract::join};
+    if (!rangeMatches(image + mainAfterJoin.rva, mainAfterJoin.bytes.data(), mainAfterJoin.bytes.size()) ||
+        !rangeMatches(image + mainJoin.rva, mainJoin.bytes.data(), mainJoin.bytes.size())) return false;
+
+    // Replace one aligned CALL word, preserving the original counter and
+    // the three bytes of the caller's following instruction.
+    static_assert(journalFrameCall % 8 == 0);
+    InputWord stock{};
+    std::copy_n(lateMain.begin() + (journalFrameCall - mainAfterJoin.rva), stock.size(), stock.begin());
+    auto replacement = stock;
+    const auto site = image + journalFrameCall;
+    constexpr std::array<unsigned char, 0> arguments{};
+    return prepareInputCall(replacement, site, 0, arguments, &afterJournalFrameJoin) &&
+           exchangeCloseCall(reinterpret_cast<void*>(site), std::bit_cast<std::uint64_t>(stock),
+                             std::bit_cast<std::uint64_t>(replacement));
+} catch (...) {
+    return false;
 }
 
 bool queueEmpty(RE::UIMessageQueue& queue) noexcept {
@@ -2102,18 +2104,16 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
         const bool enabled = onJournalProbeDesktop() && verified && publishIndividual<journal>(false);
         record(enabled ? "Journal Menu enabled for a browse experiment\n"
                        : "Journal Menu browse experiment refused; stock pause retained\n");
-        constexpr Range journalQueue[]{{nativeQueueAdd, closeCode175a10}, {movieAdvance, closeCodef2a440}};
+        constexpr Range journalQueue[]{
+            {nativeQueueAdd, closeCode175a10}, {0xf1f210, closeCodef1f210}, {0xf1f260, closeCodef1f260},
+            {0xf1e640, closeCodef1e640}, {0xf1e6b0, closeCodef1e6b0}
+        };
         journalTabHandoff = enabled && journalInputHooks && matchesTraceRanges(journalTabRanges) &&
                             matchesTraceRanges(stickOwnershipRanges) && matchesTraceRanges(journalQueue) &&
-                            publishTrace(journalAdvanceSlot, journalAdvanceCode, &advanceJournalTabs);
+                            installJournalFrameHandoff();
         if (enabled)
-            record(journalTabHandoff ? "Journal main-thread tab handoff armed\n"
-                                     : "Journal main-thread tab handoff refused\n");
-        if (journalTabHandoff && settings.journalInputTrace && priority) {
-            journalProbeTasks = SKSE::GetTaskInterface();
-            record(journalProbeTasks ? "Journal SKSE task phase probe armed\n"
-                                     : "Journal SKSE task phase probe unavailable\n");
-        }
+            record(journalTabHandoff ? "Journal post-join tab handoff armed\n"
+                                     : "Journal post-join tab handoff refused\n");
     }
     if (bookAdvanceTraceInstalled && !menuSinkInstalled) registeredUi->AddEventSink(&stickTraceMenus);
     installDistance();

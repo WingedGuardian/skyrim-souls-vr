@@ -120,21 +120,20 @@ preserves an existing executable input-dispatch callback at the verified native 
 Version 2.1 enables this option by default. The development build allows it to be
 selected independently.
 
-The headset browse experiment confirmed visible world motion. The measured native input
-callback rejected mapped tab buttons during parallel jobs. The dev handoff queues the
-rejected physical Tab Left or Tab Right press, then sends the same native UI key pair
-from the current Journal's main-thread movie update after the jobs phase. It expires
-old input and clears the queue on close. Bounded phase records show whether the
-callback reached Main, passed the jobs and UI-lock checks, found the Journal in
-focus, and saw a usable input pool and queue. Check both directions, selection, and
-ordinary closing. The previous headless run saw Journal advance on a worker and
-never reached the main-thread delivery phase. With Journal input tracing and
-controller priority enabled, the developer build also samples the regular SKSE
-task queue up to six times. It records the thread, jobs state and UI lock owners
-for the same Journal opening. The probe sends no keys. Settings, MCM, and
-save/load/quit remain unqualified. Include Journal unpausing
-in a release only after headset testing verifies tab switching. The distributed INI
-currently keeps Journal paused.
+The headset browse experiment confirmed visible world motion. Skyrim rejected
+mapped tab presses during its parallel jobs. The development handoff buffers
+the rejected physical Tab Left or Tab Right press and submits the native key
+pair on Main after the jobs join. It tries the native UI locks without waiting
+and checks that the same unpaused Journal still owns focus. A stale press
+expires or is cleared when Journal closes. The log records whether the frame
+reached the delivery checks and whether the key pair was queued. Neither the
+Journal movie callback nor the regular SKSE task queue reliably reached Main
+while the Journal was open in the headless checks.
+
+Check both directions, selection, and ordinary closing. Settings, MCM, and
+save/load/quit remain unqualified. Include Journal unpausing in a release only
+after headset testing verifies tab switching. The distributed INI keeps Journal
+paused.
 
 `MenuDiagnostics=1` enables bounded observation of Book and Lockpicking native Show and Update, signed Lockpicking stick input, and the native jump and crouch stick callbacks while Journal, Inventory, or a Container Menu is open. It also requires `ControllerMenus=1` and defaults off. A Book sample records the native startup state and whether a page texture exists. A Lockpicking sample records the current and expected initialization thread, initialization state, and native pick and lock angles. The traces can run with stock or experimental menu flags and forward the original input and message calls. A jump or crouch latch transition shows native handler state and should be compared with visible gameplay. Use the same DLL and controller settings in both comparisons.
 

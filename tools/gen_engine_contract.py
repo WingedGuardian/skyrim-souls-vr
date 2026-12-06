@@ -33,7 +33,6 @@ CONSTRUCTOR_FLAGS = {
 }
 TRACE_SLOTS = {
     "bookAdvance": (0x172F8A0, 5, 0x8823C0, 0x48),
-    "journalAdvance": (0x174E278, 5, 0x92DB10, 0x32),
     "journalCanProcess": (0x174E2D8, 1, 0x92E2F0, 24),
     "journalProcessButton": (0x174E2D8, 8, 0x92E670, 24),
     "lockpickingThumbstick": (0x1739FD0, 6, 0x8C4270, 0xAA),
@@ -45,7 +44,11 @@ MENU_TRACE_RANGES = {
     "lockpickingTraceRanges": [(0x8C3ED8, 0x62)],
     "lockDeferredRanges": [(0x8C4C29, 0x2D)],
     "journalTabRanges": [(0x8D56A3, 13), (0x92E301, 18), (0x92EBEE, 0x8B),
-                         (0xF375B0, 0x6F), (0xF209A0, 0xBD), (0xF1B68E, 26)],
+                         (0xF375B0, 0x6F), (0xF209A0, 0xBD),
+                         # The native counter, UI spin-lock protocol and the
+                         # dispatcher tail that drains the queue before resetting the key pool.
+                         (0xC3EAE0, 4), (0x14339A, 0x94), (0xF1B6FF, 0x28),
+                         (0xF1B20B, 0x56), (0xF37730, 0xA)],
     "traceDispatchRanges": [(0xF1AA12, 25), (0xF1AC52, 0xAE), (0xF1B1DA, 43), (0xF1CB10, 0xC3)],
     # Book Update initializes missing textures and completes page setup before
     # its normal update. Check the jobs predicate used by the retry and by Update.
