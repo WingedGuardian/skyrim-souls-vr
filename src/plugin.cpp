@@ -105,7 +105,7 @@ Why config(){
             !readSwitch("BarterMenu", true, menus.barter) ||
             !readSwitch("GiftMenu", true, menus.gift) ||
             !readSwitch("Pickpocket", true, menus.pickpocket) ||
-            !readSwitch("FollowerGear", false, menus.followerGear) ||
+            !readSwitch("FollowerGear", true, menus.followerGear) ||
 #ifndef SOULS_RELEASE_BUILD
             !readSwitch("BookMenu", false, menus.book) ||
             !readSwitch("BookDeferredUnpause", false, menus.bookDeferredUnpause) ||

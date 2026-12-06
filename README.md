@@ -1,7 +1,7 @@
 # Skyrim Souls VR
 
 Skyrim Souls VR is an SKSE plugin for **Skyrim VR 1.4.15**. Version 2.1 gives focused
-menus priority over gameplay controller input and adds optional unpaused follower
+menus priority over gameplay controller input and adds a switch for unpaused follower
 gear exchange. It retains independent pause switches for the item selector (TweenMenu),
 Inventory, Magic, Favorites, Containers, Barter, Gift, and Pickpocketing.
 
@@ -61,8 +61,8 @@ ContainerMenu=1
 BarterMenu=1
 GiftMenu=1
 Pickpocket=1
-; Optional unpaused ordinary follower gear exchange
-FollowerGear=0
+; Keep ordinary follower gear exchange unpaused (0 restores stock pause)
+FollowerGear=1
 ; Keep controller input in the focused menu
 MenuControllerPriority=1
 ; Distance in metres (0 disables distance-based closing)
@@ -80,7 +80,9 @@ looting and container theft. `Pickpocket` controls the separate pickpocket mode.
 currently identifies native NPC gear exchanges by the player's teammate flag. Quest scripts can
 also set this flag. Diplomatic Immunity sets it on the hidden gear recipient before forcing the
 actor's inventory open. Ordinary follower trade passed headset testing. That forced
-quest handover remains unverified, so follower unpausing is opt-in.
+quest handover remains unverified. Current source builds enable follower unpausing
+by default when `ControllerMenus=1`. Set `FollowerGear=0` to retain stock pause.
+The original 2.1.0 package set `FollowerGear=0`.
 
 Auto-close applies to enabled Containers, Barter, Gift and Pickpocketing. It arms after the player
 comes within range of the current target. An opening with an unresolved or ambiguous target keeps

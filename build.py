@@ -51,9 +51,9 @@ LOADER_CASES = [  # (label, ini text, plugin loads, expected pools)
     ('auto-close-invalid', '[General]\nControllerMenus=1\nAutoCloseDistance=3 metres\n', False, 0),
     ('auto-close-negative', '[General]\nControllerMenus=1\nAutoCloseDistance=-1\n', False, 0),
     ('auto-close-nonfinite', '[General]\nControllerMenus=1\nAutoCloseDistance=nan\n', False, 0),
-    ('master-off', '[General]\nControllerMenus=0\nMagicMenu=1\nFavoritesMenu=1\n', True, 0),
+    ('master-off', '[General]\nControllerMenus=0\nMagicMenu=1\nFavoritesMenu=1\nFollowerGear=1\n', True, 0),
     ('magic-explicit-off', '[General]\nControllerMenus=1\nMagicUnpause=1\nMagicMenu=0\n'
-     'TweenMenu=0\nInventoryMenu=0\nFavoritesMenu=0\nContainerMenu=0\nBarterMenu=0\nGiftMenu=0\nPickpocket=0\n', True, 0),
+     'TweenMenu=0\nInventoryMenu=0\nFavoritesMenu=0\nContainerMenu=0\nBarterMenu=0\nGiftMenu=0\nPickpocket=0\nFollowerGear=0\n', True, 0),
     ('magic-explicit-on', '[General]\nControllerMenus=1\nMagicUnpause=0\nMagicMenu=1\n'
      'TweenMenu=0\nInventoryMenu=0\nFavoritesMenu=0\nContainerMenu=0\nBarterMenu=0\nGiftMenu=0\nPickpocket=0\n', True, 1),
 ]
@@ -210,7 +210,11 @@ def main():
         ('book-deferred-invalid', journal_only + 'BookDeferredUnpause=yes\n', False, 0),
     ]
     dev_profile = (HERE / 'tools/SkyrimSoulsVRInventory.dev.ini').read_text(encoding='utf-8')
-    cases = LOADER_CASES + priority_cases
+    follower_cases = [
+        ('follower-default-on', journal_only.replace('FollowerGear=0\n', ''), True, 1),
+        ('follower-explicit-off', journal_only, True, 0),
+    ]
+    cases = LOADER_CASES + priority_cases + follower_cases
     if args.release:
         excluded = ('BookMenu', 'BookDeferredUnpause', 'LockpickingMenu', 'TrainingMenu',
                     'JournalBrowseExperiment', 'JournalInputTrace', 'MenuDiagnostics')
