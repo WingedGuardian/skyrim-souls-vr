@@ -45,9 +45,11 @@ MENU_TRACE_RANGES = {
     "lockDeferredRanges": [(0x8C4C29, 0x2D)],
     "journalTabRanges": [(0x8D56A3, 13), (0x92E301, 18), (0x92EBEE, 0x8B),
                          (0xF375B0, 0x6F), (0xF209A0, 0xBD),
-                         # UI spin-lock protocol and the dispatcher tail that
-                         # drains the queue before resetting the key pool.
-                         (0x14339A, 0x94), (0xF1B6FF, 0x28), (0xF1B20B, 0x56), (0xF37730, 0xA)],
+                         # The UI spin-lock protocol and the pool reset body.
+                         (0x14339A, 0x94), (0xF1B6FF, 0x28), (0xF37730, 0xA)],
+    # Keep this separate to verify SKSEVR's exact four-byte operand change at
+    # the final UI command callback while requiring the queue and reset context.
+    "journalDrainRanges": [(0xF1B20B, 0x56)],
     "journalCounterRanges": [(0xC3EAE0, 4)],
     "traceDispatchRanges": [(0xF1AA12, 25), (0xF1AC52, 0xAE), (0xF1B1DA, 43), (0xF1CB10, 0xC3)],
     # Book Update initializes missing textures and completes page setup before

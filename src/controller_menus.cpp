@@ -1220,27 +1220,28 @@ std::uintptr_t readCallTarget(std::uintptr_t call) noexcept {
     return call + 5 + displacement;
 }
 
-bool moduleOwnsCallTarget(std::uintptr_t target, HMODULE module) noexcept {
-    if (!module || !executableInputDestination(target)) return false;
+std::uintptr_t moduleCallTarget(std::uintptr_t target, HMODULE module) noexcept {
+    if (!module || !executableInputDestination(target)) return 0;
     HMODULE owner{};
     constexpr auto flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
-    if (GetModuleHandleExW(flags, reinterpret_cast<LPCWSTR>(target), &owner)) return owner == module;
+    if (GetModuleHandleExW(flags, reinterpret_cast<LPCWSTR>(target), &owner)) return owner == module ? target : 0;
     // Follow only the usual SKSE JMP [RIP] relay. The engine's already installed
     // call continues to own forwarding; this check does not execute the target.
     constexpr std::array<unsigned char, 6> indirectJump{0xff, 0x25, 0, 0, 0, 0};
-    if (!rangeMatches(target, indirectJump.data(), indirectJump.size())) return false;
+    if (!rangeMatches(target, indirectJump.data(), indirectJump.size())) return 0;
     std::uintptr_t destination{};
-    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(target + indirectJump.size()),
-                             &destination, sizeof(destination), nullptr) &&
-           executableInputDestination(destination) &&
-           GetModuleHandleExW(flags, reinterpret_cast<LPCWSTR>(destination), &owner) && owner == module;
+    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(target + indirectJump.size()),
+                           &destination, sizeof(destination), nullptr) ||
+        !executableInputDestination(destination) ||
+        !GetModuleHandleExW(flags, reinterpret_cast<LPCWSTR>(destination), &owner) || owner != module) return 0;
+    return destination;
 }
 
 bool matchesLockStartup(bool chainForeign) noexcept {
     if (matchesTraceRanges(lockpickingTraceRanges)) return true;
     constexpr std::uintptr_t call = 0x8c3f2c;
     if (!chainForeign || !matchesExcept(lockpickingTraceRanges[0], call + 1, 4) ||
-        !moduleOwnsCallTarget(readCallTarget(image + call), GetModuleHandleW(L"EngineFixes.dll"))) return false;
+        !moduleCallTarget(readCallTarget(image + call), GetModuleHandleW(L"EngineFixes.dll"))) return false;
     record("Lockpicking initialization preserved the Engine Fixes angle guard\n");
     return true;
 }
@@ -1258,7 +1259,7 @@ bool matchesBookPresentation(bool chainForeign) noexcept {
     }
     if (matchesTraceRanges({bookPresentationRanges + 1, 1})) return true;
     if (!chainForeign || !matchesExcept(bookPresentationRanges[1], takeButtonCall + 1, 4) ||
-        !moduleOwnsCallTarget(readCallTarget(image + takeButtonCall), GetModuleHandleW(L"po3_Tweaks.dll"))) {
+        !moduleCallTarget(readCallTarget(image + takeButtonCall), GetModuleHandleW(L"po3_Tweaks.dll"))) {
         record("Book deferred release refused at the page setup or Take-button call bytes\n");
         return false;
     }
@@ -1764,6 +1765,39 @@ void __declspec(noinline) afterJournalFrameJoin(void* counter) {
     SetLastError(outgoing);
 }
 
+bool matchesJournalQueueDrain() noexcept {
+    if (matchesTraceRanges(journalDrainRanges)) return true;
+
+    // SKSEVR's UI task hook replaces only the rel32 operand at 0xf1b248.
+    // Its wrapper calls Skyrim's original queue routine before its UI tasks.
+    constexpr std::uintptr_t call = 0xf1b248;
+    if (!matchesExcept(journalDrainRanges[0], call + 1, 4)) {
+        record("Journal queue drain or key pool reset differs outside the SKSE UI call\n");
+        return false;
+    }
+    const auto target = moduleCallTarget(readCallTarget(image + call), GetModuleHandleW(L"sksevr_1_4_15.dll"));
+    constexpr unsigned char loadEngineBase[]{0x48, 0x83, 0xec, 0x58, 0x48, 0x8b, 0x05};
+    constexpr unsigned char addQueueRva[]{0x48, 0x05, 0xc0, 0xfb, 0xf1, 0x00, 0x48, 0x89, 0x05};
+    constexpr unsigned char callQueue[]{0xff, 0xd0};
+    if (!target || !rangeMatches(target, loadEngineBase, sizeof(loadEngineBase)) ||
+        !rangeMatches(target + 0xb, addQueueRva, sizeof(addQueueRva)) ||
+        !rangeMatches(target + 0x18, callQueue, sizeof(callQueue))) {
+        record("Journal could not recognize the SKSE UI queue forwarder at RVA 0xf1b248\n");
+        return false;
+    }
+    std::int32_t displacement{};
+    std::uintptr_t engineBase{};
+    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(target + 7),
+                           &displacement, sizeof(displacement), nullptr) ||
+        !ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(target + 0xb + displacement),
+                           &engineBase, sizeof(engineBase), nullptr) || engineBase != image) {
+        record("Journal SKSE UI queue forwarder uses an unexpected engine base\n");
+        return false;
+    }
+    record("Journal verified the SKSE UI queue forwarder\n");
+    return true;
+}
+
 bool installJournalFrameHandoff(bool chainForeign) noexcept try {
     using soulsInventory::native::contract::lateMain;
     const Range mainAfterJoin{0x5bb16e, lateMain};
@@ -2140,7 +2174,7 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
                             matchesTraceRanges(journalTabRanges, "Journal tab or UI-lock contract differs") &&
                             matchesTraceRanges(stickOwnershipRanges, "Journal input ownership differs") &&
                             matchesTraceRanges(journalQueue, "Journal UI queue contract differs") &&
-                            installJournalFrameHandoff(chainForeign);
+                            matchesJournalQueueDrain() && installJournalFrameHandoff(chainForeign);
         if (enabled)
             record(journalTabHandoff ? "Journal post-join tab handoff armed\n"
                                      : "Journal post-join tab handoff refused\n");
