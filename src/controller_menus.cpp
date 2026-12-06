@@ -1180,10 +1180,18 @@ void dispatchPlayerInput(void* controls, InputEvent* event) {
     if (forward) original(controls, event);
 }
 
-bool matchesTraceRanges(std::span<const Range> ranges) noexcept {
-    return std::all_of(ranges.begin(), ranges.end(), [](Range range) {
-        return rangeMatches(image + range.rva, range.bytes.data(), range.bytes.size());
-    });
+bool matchesTraceRanges(std::span<const Range> ranges, const char* refusal = nullptr) noexcept {
+    for (const auto& range : ranges) {
+        if (rangeMatches(image + range.rva, range.bytes.data(), range.bytes.size())) continue;
+        if (refusal) {
+            char line[172]{};
+            std::snprintf(line, sizeof(line), "%s at RVA 0x%llx\n", refusal,
+                          static_cast<unsigned long long>(range.rva));
+            record(line);
+        }
+        return false;
+    }
+    return true;
 }
 
 using InputWord = std::array<unsigned char, 8>;
@@ -1756,12 +1764,23 @@ void __declspec(noinline) afterJournalFrameJoin(void* counter) {
     SetLastError(outgoing);
 }
 
-bool installJournalFrameHandoff() noexcept try {
+bool installJournalFrameHandoff(bool chainForeign) noexcept try {
     using soulsInventory::native::contract::lateMain;
     const Range mainAfterJoin{0x5bb16e, lateMain};
-    const Range mainJoin{0x57cba0, soulsInventory::native::contract::join};
-    if (!rangeMatches(image + mainAfterJoin.rva, mainAfterJoin.bytes.data(), mainAfterJoin.bytes.size()) ||
-        !rangeMatches(image + mainJoin.rva, mainJoin.bytes.data(), mainJoin.bytes.size())) return false;
+    const Range frames[]{mainAfterJoin, {0x57cba0, soulsInventory::native::contract::join}};
+    if (!matchesTraceRanges(frames, "Journal native frame or join differs")) return false;
+
+    // Engine Fixes can replace just ScrapHeap::SetKeepPages with RET and
+    // INT3 padding. Forward the installed routine in either case. The join,
+    // not this allocator call, establishes the handoff's frame position.
+    constexpr std::array<unsigned char, 4> engineFixesKeepPages{0xc3, 0xcc, 0xcc, 0xcc};
+    const bool stockCounter = matchesTraceRanges(journalCounterRanges);
+    const bool compatibleCounter = !stockCounter && chainForeign && GetModuleHandleW(L"EngineFixes.dll") &&
+        rangeMatches(image + journalFrameCounter, engineFixesKeepPages.data(), engineFixesKeepPages.size());
+    if (!stockCounter && !compatibleCounter) {
+        record("Journal ScrapHeap::SetKeepPages differs at RVA 0xc3eae0\n");
+        return false;
+    }
 
     // Replace one aligned CALL word, preserving the original counter and
     // the three bytes of the caller's following instruction.
@@ -1771,10 +1790,19 @@ bool installJournalFrameHandoff() noexcept try {
     auto replacement = stock;
     const auto site = image + journalFrameCall;
     constexpr std::array<unsigned char, 0> arguments{};
-    return prepareInputCall(replacement, site, 0, arguments, &afterJournalFrameJoin) &&
-           exchangeCloseCall(reinterpret_cast<void*>(site), std::bit_cast<std::uint64_t>(stock),
-                             std::bit_cast<std::uint64_t>(replacement));
+    if (!prepareInputCall(replacement, site, 0, arguments, &afterJournalFrameJoin)) {
+        record("Journal could not prepare the frame trampoline\n");
+        return false;
+    }
+    if (!exchangeCloseCall(reinterpret_cast<void*>(site), std::bit_cast<std::uint64_t>(stock),
+                           std::bit_cast<std::uint64_t>(replacement))) {
+        record("Journal could not publish the frame call at RVA 0x5bb1d0\n");
+        return false;
+    }
+    if (compatibleCounter) record("Journal frame handoff preserved Engine Fixes' ScrapHeap replacement\n");
+    return true;
 } catch (...) {
+    record("Journal could not allocate the frame trampoline\n");
     return false;
 }
 
@@ -2108,9 +2136,11 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
             {nativeQueueAdd, closeCode175a10}, {0xf1f210, closeCodef1f210}, {0xf1f260, closeCodef1f260},
             {0xf1e640, closeCodef1e640}, {0xf1e6b0, closeCodef1e6b0}
         };
-        journalTabHandoff = enabled && journalInputHooks && matchesTraceRanges(journalTabRanges) &&
-                            matchesTraceRanges(stickOwnershipRanges) && matchesTraceRanges(journalQueue) &&
-                            installJournalFrameHandoff();
+        journalTabHandoff = enabled && journalInputHooks &&
+                            matchesTraceRanges(journalTabRanges, "Journal tab or UI-lock contract differs") &&
+                            matchesTraceRanges(stickOwnershipRanges, "Journal input ownership differs") &&
+                            matchesTraceRanges(journalQueue, "Journal UI queue contract differs") &&
+                            installJournalFrameHandoff(chainForeign);
         if (enabled)
             record(journalTabHandoff ? "Journal post-join tab handoff armed\n"
                                      : "Journal post-join tab handoff refused\n");

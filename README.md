@@ -126,8 +126,11 @@ the rejected physical Tab Left or Tab Right press and submits the native key
 pair on Main after the jobs join. It tries the native UI locks without waiting
 and checks that the same unpaused Journal still owns focus. A stale press
 expires or is cleared when Journal closes. The log records whether the frame
-reached the delivery checks and whether the key pair was queued. Neither the
-Journal movie callback nor the regular SKSE task queue reliably reached Main
+reached the delivery checks and whether the key pair was queued. With
+`ChainForeignHandlers=1`, the frame hook also forwards the exact Engine Fixes
+ScrapHeap replacement. It verifies the surrounding native frame and job join
+in both cases. Neither the Journal movie callback nor the regular SKSE task
+queue reliably reached Main
 while the Journal was open in the headless checks.
 
 Check both directions, selection, and ordinary closing. Settings, MCM, and
