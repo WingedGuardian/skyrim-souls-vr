@@ -127,7 +127,12 @@ from the current Journal's main-thread movie update after the jobs phase. It exp
 old input and clears the queue on close. Bounded phase records show whether the
 callback reached Main, passed the jobs and UI-lock checks, found the Journal in
 focus, and saw a usable input pool and queue. Check both directions, selection, and
-ordinary closing. Settings, MCM, and save/load/quit remain unqualified. Include Journal unpausing
+ordinary closing. The previous headless run saw Journal advance on a worker and
+never reached the main-thread delivery phase. With Journal input tracing and
+controller priority enabled, the developer build also samples the regular SKSE
+task queue up to six times. It records the thread, jobs state and UI lock owners
+for the same Journal opening. The probe sends no keys. Settings, MCM, and
+save/load/quit remain unqualified. Include Journal unpausing
 in a release only after headset testing verifies tab switching. The distributed INI
 currently keeps Journal paused.
 

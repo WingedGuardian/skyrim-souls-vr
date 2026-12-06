@@ -153,6 +153,10 @@ bool journalTabHandoff{};
 std::atomic<unsigned> journalTabDeliveries{};
 enum class JournalPhase : unsigned { caller, thread, jobs, locks, focus, pool, queue, ready };
 std::atomic<unsigned> journalPhases{};
+const SKSE::TaskInterface* journalProbeTasks{};
+std::atomic<std::uint64_t> journalProbeOpening{};
+std::atomic<bool> journalProbePending{};
+TraceCadence journalProbeSamples{};
 
 void recordJournalPhase(JournalPhase phase, const char* line) noexcept {
     const auto bit = 1u << static_cast<unsigned>(phase);
@@ -162,6 +166,9 @@ void recordJournalPhase(JournalPhase phase, const char* line) noexcept {
 void resetJournalTabs(std::uintptr_t identity = 0) noexcept {
     AcquireSRWLockExclusive(&journalTabsLock);
     journalTabs.reset(identity);
+    if (journalProbeTasks)
+        journalProbeOpening.store(updateMenuFocus(journalProbeOpening.load(std::memory_order_relaxed), identity != 0),
+                                  std::memory_order_release);
     ReleaseSRWLockExclusive(&journalTabsLock);
 }
 
@@ -1113,6 +1120,54 @@ void recordFollowerInput(const FollowerInputSamples& samples, const InputEvent* 
     }
 }
 
+void queueJournalTaskProbe() noexcept {
+    if (!journalProbeTasks) return;
+    const auto opening = journalProbeOpening.load(std::memory_order_acquire);
+    if (!hasMenuFocus(opening)) return;
+
+    // SKSE runs tasks with its queue lock held. Publish from the input batch
+    // only after returning from native subscribers and with neither UI lock owned.
+    const auto thread = GetCurrentThreadId();
+    const auto* cs = reinterpret_cast<const volatile CRITICAL_SECTION*>(image + 0x318B978);
+    const auto* uiLock = reinterpret_cast<const volatile std::uint32_t*>(
+        reinterpret_cast<std::uintptr_t>(registeredUi) + 0x158);
+    if (reinterpret_cast<std::uintptr_t>(cs->OwningThread) == thread || uiLock[0] == thread ||
+        journalProbePending.exchange(true, std::memory_order_acq_rel)) return;
+
+    const auto posted = GetTickCount64();
+    if (!journalProbeSamples.take(posted, 250, 6)) {
+        journalProbePending.store(false, std::memory_order_release);
+        return;
+    }
+    try {
+        journalProbeTasks->AddTask([opening, posted]() noexcept {
+            const auto outgoing = GetLastError();
+            // No native lock acquisition or menu dereference in the SKSE queue.
+            // An earlier opening can never certify a newly opened Journal.
+            if (journalProbeOpening.load(std::memory_order_acquire) == opening) {
+                const auto tid = GetCurrentThreadId();
+                const auto* outer = reinterpret_cast<const volatile CRITICAL_SECTION*>(image + 0x318B978);
+                const auto ui = *reinterpret_cast<const volatile std::uintptr_t*>(image + 0x1F83200);
+                const auto* lock = ui ? reinterpret_cast<const volatile std::uint32_t*>(ui + 0x158) : nullptr;
+                char line[220]{};
+                std::snprintf(line, sizeof(line),
+                              "Journal SKSE task opening=%llu delay_ms=%llu tid=%lu main=%u jobs=%d outer_owner=%llu ui_owner=%lu ui_depth=%lu\n",
+                              static_cast<unsigned long long>(focusGeneration(opening)),
+                              static_cast<unsigned long long>(GetTickCount64() - posted), tid,
+                              unsigned(onNativeMainThread(tid)), servingThreadState(),
+                              static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(outer->OwningThread)),
+                              lock ? static_cast<unsigned long>(lock[0]) : 0ul,
+                              lock ? static_cast<unsigned long>(lock[1]) : 0ul);
+                record(line);
+            }
+            journalProbePending.store(false, std::memory_order_release);
+            SetLastError(outgoing);
+        });
+    } catch (...) {
+        record("Journal SKSE task probe submission failed; further samples disabled\n");
+    }
+}
+
 void sendInputBatch(void* source, InputEvent* const* events) {
     const auto original = originalInputBatch.load(std::memory_order_acquire);
     if (!priorityActive()) return original(source, events);
@@ -1138,6 +1193,7 @@ void sendInputBatch(void* source, InputEvent* const* events) {
                 controllerInputAllowed(controllerResume, *event, true);
         }
     }
+    queueJournalTaskProbe();
     SetLastError(outgoing);
 }
 
@@ -2053,6 +2109,11 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
         if (enabled)
             record(journalTabHandoff ? "Journal main-thread tab handoff armed\n"
                                      : "Journal main-thread tab handoff refused\n");
+        if (journalTabHandoff && settings.journalInputTrace && priority) {
+            journalProbeTasks = SKSE::GetTaskInterface();
+            record(journalProbeTasks ? "Journal SKSE task phase probe armed\n"
+                                     : "Journal SKSE task phase probe unavailable\n");
+        }
     }
     if (bookAdvanceTraceInstalled && !menuSinkInstalled) registeredUi->AddEventSink(&stickTraceMenus);
     installDistance();
