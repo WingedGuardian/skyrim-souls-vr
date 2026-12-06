@@ -83,6 +83,12 @@ constexpr bool bookCanRelease(std::uint32_t flags, std::uint32_t pauses, bool pa
     return initializedMenuCanRelease(flags, pauses, pageTexture && pageSetup);
 }
 
+constexpr bool bookCanRequestUpdate(bool requested, bool nativeMainThread, int jobs, bool pageTexture,
+                                    std::uint32_t loadState) noexcept {
+    // State 2 lets the native Update create the page texture if the movie has not seen it yet.
+    return !requested && nativeMainThread && jobs == 0 && (pageTexture || loadState == 2);
+}
+
 constexpr bool lockCanRelease(std::uint32_t flags, std::uint32_t pauses, bool nativeMainThread,
                               bool initialized) noexcept {
     return initializedMenuCanRelease(flags, pauses, nativeMainThread && initialized);

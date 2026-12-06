@@ -136,6 +136,8 @@ struct BookOpeningTrace {
     bool textureReady{};
     bool logTiming{};
     bool updateRequested{};
+    bool updateObserved{};
+    bool updateQueueBlocked{};
 };
 BookOpeningTrace bookOpeningTrace{};
 bool bookAdvanceTraceInstalled{};
@@ -149,7 +151,13 @@ SRWLOCK journalTabsLock = SRWLOCK_INIT;
 JournalTabs journalTabs;
 bool journalTabHandoff{};
 std::atomic<unsigned> journalTabDeliveries{};
-std::atomic_flag journalTabPhaseSeen{};
+enum class JournalPhase : unsigned { caller, thread, jobs, locks, focus, pool, queue, ready };
+std::atomic<unsigned> journalPhases{};
+
+void recordJournalPhase(JournalPhase phase, const char* line) noexcept {
+    const auto bit = 1u << static_cast<unsigned>(phase);
+    if (!(journalPhases.fetch_or(bit, std::memory_order_relaxed) & bit)) record(line);
+}
 
 void resetJournalTabs(std::uintptr_t identity = 0) noexcept {
     AcquireSRWLockExclusive(&journalTabsLock);
@@ -1553,11 +1561,23 @@ bool currentPausedOpening(const RE::UI& ui, const RE::IMenu* menu, const Target&
 
 template<Target& target>
 void releaseInitializedPause(RE::IMenu* menu, RE::UIMessage& message, RE::UI_MESSAGE_RESULTS result) noexcept {
-    if (message.data || result != RE::UI_MESSAGE_RESULTS::kHandled || !ownsCloseCall() || !ownsTarget<target>()) return;
+    if (message.data || !ownsCloseCall() || !ownsTarget<target>()) return;
     const auto thread = GetCurrentThreadId();
     const auto* ui = lockedUi(thread);
+    if (!ui || ui != registeredUi) return;
     const auto identity = &target == &book ? bookOpeningTrace.identity : lockOpeningIdentity;
-    if (!ui || ui != registeredUi || !currentPausedOpening(*ui, menu, target, identity)) return;
+    if (!currentPausedOpening(*ui, menu, target, identity)) return;
+    if constexpr (&target == &book) {
+        if (bookOpeningTrace.logTiming && bookOpeningTrace.updateRequested && !bookOpeningTrace.updateObserved) {
+            bookOpeningTrace.updateObserved = true;
+            char line[160]{};
+            std::snprintf(line, sizeof(line), "Book observed stacked Update after request: result=%u texture=%u setup=%u jobs=%d\n",
+                          unsigned(result), readBookTrace(menu).texture, unsigned(traceRead<unsigned char>(menu, 0xa6)),
+                          servingThreadState());
+            record(line);
+        }
+    }
+    if (result != RE::UI_MESSAGE_RESULTS::kHandled) return;
     const auto flags = menu->menuFlags.underlying();
     const bool ready = [&] {
         if constexpr (&target == &book)
@@ -1619,17 +1639,23 @@ void __declspec(noinline) traceBookAdvance(RE::IMenu* menu, float interval, std:
                 bookOpeningTrace.advanced = true;
                 bookOpeningTrace.textureReady = snapshot.texture != 0;
             }
-            if (bookQueueFallback && !messageUi && !bookOpeningTrace.updateRequested &&
-                ownsCloseCall() && ownsTarget<book>() && currentPausedOpening(*ui, menu, book, bookOpeningTrace.identity)) {
+            if (bookQueueFallback && !messageUi && currentPausedOpening(*ui, menu, book, bookOpeningTrace.identity) &&
+                bookCanRequestUpdate(bookOpeningTrace.updateRequested, onNativeMainThread(thread), snapshot.mode,
+                                     snapshot.texture != 0, traceRead<std::uint32_t>(menu, 0xa8)) &&
+                ownsCloseCall() && ownsTarget<book>()) {
                 auto* queue = RE::UIMessageQueue::GetSingleton();
-                // Wait for the queue to drain. A normal Update has no payload
-                // or identity. Release still requires the current opening.
+                // The stock Update can finish page setup. Keep the release in
+                // the native message dispatcher, which verifies the opening.
                 if (queue && recognizedQueue(*queue) && queueEmpty(*queue)) {
                     bookOpeningTrace.updateRequested = true;
                     using AddMessage = void (*)(RE::UIMessageQueue*, const RE::BSFixedString&,
                                                 RE::UI_MESSAGE_TYPE, RE::IUIMessageData*);
                     reinterpret_cast<AddMessage>(image + nativeQueueAdd)(
                         queue, RE::BSFixedString(book.name), RE::UI_MESSAGE_TYPE::kUpdate, nullptr);
+                    if (bookOpeningTrace.logTiming) record("Book requested a native Update after page readiness\n");
+                } else if (bookOpeningTrace.logTiming && !bookOpeningTrace.updateQueueBlocked) {
+                    bookOpeningTrace.updateQueueBlocked = true;
+                    record("Book page ready; waiting for the verified idle UI queue\n");
                 }
             }
         }
@@ -1637,49 +1663,60 @@ void __declspec(noinline) traceBookAdvance(RE::IMenu* menu, float interval, std:
     SetLastError(outgoing);
 }
 
+void deliverJournalTabs(RE::IMenu* menu, std::uintptr_t caller, Advance bridge) {
+    if (caller != image + movieAdvanceReturn)
+        return recordJournalPhase(JournalPhase::caller, "Journal movie Advance observed outside the verified UI caller\n");
+    const auto thread = GetCurrentThreadId();
+    if (!onNativeMainThread(thread))
+        return recordJournalPhase(JournalPhase::thread, "Journal movie Advance observed off the main thread\n");
+    if (servingThreadState() != 0)
+        return recordJournalPhase(JournalPhase::jobs, "Journal main-thread Advance observed before the jobs phase cleared\n");
+    const auto* ui = idleMovieUi(thread);
+    if (!ui || ui != registeredUi)
+        return recordJournalPhase(JournalPhase::locks, "Journal main-thread Advance lacks the verified idle UI lock\n");
+
+    const auto identity = reinterpret_cast<std::uintptr_t>(menu);
+    if (ui->numPausesGame != 0 || journal.openedIdentity != identity || !ownsTarget<journal>() ||
+        advanceSlot(journal) != bridge || traceRead<std::uintptr_t>(menu, 0) != image + journalVtable ||
+        !menu->uiMovie || StickTraceMenus::focusedMenu(*ui) != menu)
+        return recordJournalPhase(JournalPhase::focus, "Journal idle UI Advance lacks unpaused Journal input ownership\n");
+
+    // This is the same interned name and input pool used by the stock
+    // Journal button handler at 0x92ec61 through 0x92ec74.
+    const auto& name = *reinterpret_cast<const RE::BSFixedString*>(identity + 0x38);
+    auto* pool = *reinterpret_cast<void* const*>(image + 0x3013620);
+    if (std::strcmp(name.c_str(), journal.name) || !pool || traceRead<unsigned>(pool, 4) > 30)
+        return recordJournalPhase(JournalPhase::pool, "Journal input ownership verified; native name or input pool unavailable\n");
+    auto* queue = RE::UIMessageQueue::GetSingleton();
+    if (!queue || !recognizedQueue(*queue) || !queueEmpty(*queue))
+        return recordJournalPhase(JournalPhase::queue, "Journal input pool available; waiting for the verified idle UI queue\n");
+
+    recordJournalPhase(JournalPhase::ready, "Journal observed its input delivery phase on the native main thread\n");
+    AcquireSRWLockExclusive(&journalTabsLock);
+    const auto key = journalTabs.take(identity, GetTickCount64());
+    ReleaseSRWLockExclusive(&journalTabsLock);
+    if (!key) return;
+
+    using MakeKey = void* (*)(void*, unsigned, unsigned, unsigned, unsigned, bool);
+    using SendKey = void (*)(const RE::BSFixedString*, void*);
+    const auto make = reinterpret_cast<MakeKey>(image + 0xf375b0);
+    const auto send = reinterpret_cast<SendKey>(image + 0xf209a0);
+    auto* down = make(pool, 5, key, 0, 0, false);
+    auto* up = make(pool, 6, key, 0, 0, false);
+    if (!down || !up) return;
+    send(&name, down);
+    send(&name, up);
+    if (journalTabDeliveries.fetch_add(1, std::memory_order_relaxed) < 32)
+        record(key == 0x65 ? "Journal queued Tab Left in the native UI on Main\n"
+                           : "Journal queued Tab Right in the native UI on Main\n");
+}
+
 void __declspec(noinline) advanceJournalTabs(RE::IMenu* menu, float interval, std::uint32_t currentTime) {
     const auto caller = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
     reinterpret_cast<Advance>(image + journalAdvanceCode.rva)(menu, interval, currentTime);
     const auto outgoing = GetLastError();
-    const auto thread = GetCurrentThreadId();
-    if (active.load(std::memory_order_acquire) && journalTabHandoff && menu &&
-        caller == image + movieAdvanceReturn && onNativeMainThread(thread) && servingThreadState() == 0) {
-        const auto* ui = idleMovieUi(thread);
-        const auto identity = reinterpret_cast<std::uintptr_t>(menu);
-        if (ui && ui == registeredUi && ui->numPausesGame == 0 && journal.openedIdentity == identity &&
-            ownsTarget<journal>() && advanceSlot(journal) == &advanceJournalTabs &&
-            traceRead<std::uintptr_t>(menu, 0) == image + journalVtable && menu->uiMovie &&
-            StickTraceMenus::focusedMenu(*ui) == menu) {
-            // This is the same interned menu name and input pool read by the
-            // stock Journal button handler at 0x92ec61 through 0x92ec74.
-            const auto& name = *reinterpret_cast<const RE::BSFixedString*>(identity + 0x38);
-            auto* pool = *reinterpret_cast<void* const*>(image + 0x3013620);
-            auto* queue = RE::UIMessageQueue::GetSingleton();
-            if (!std::strcmp(name.c_str(), journal.name) && pool && traceRead<unsigned>(pool, 4) <= 30 &&
-                queue && recognizedQueue(*queue) && queueEmpty(*queue)) {
-                if (!journalTabPhaseSeen.test_and_set(std::memory_order_relaxed))
-                    record("Journal observed its input delivery phase on the native main thread\n");
-                AcquireSRWLockExclusive(&journalTabsLock);
-                const auto key = journalTabs.take(identity, GetTickCount64());
-                ReleaseSRWLockExclusive(&journalTabsLock);
-                if (key) {
-                    using MakeKey = void* (*)(void*, unsigned, unsigned, unsigned, unsigned, bool);
-                    using SendKey = void (*)(const RE::BSFixedString*, void*);
-                    const auto make = reinterpret_cast<MakeKey>(image + 0xf375b0);
-                    const auto send = reinterpret_cast<SendKey>(image + 0xf209a0);
-                    auto* down = make(pool, 5, key, 0, 0, false);
-                    auto* up = make(pool, 6, key, 0, 0, false);
-                    if (down && up) {
-                        send(&name, down);
-                        send(&name, up);
-                        if (journalTabDeliveries.fetch_add(1, std::memory_order_relaxed) < 32)
-                            record(key == 0x65 ? "Journal queued Tab Left in the native UI on Main\n"
-                                               : "Journal queued Tab Right in the native UI on Main\n");
-                    }
-                }
-            }
-        }
-    }
+    if (active.load(std::memory_order_acquire) && journalTabHandoff && menu)
+        deliverJournalTabs(menu, caller, &advanceJournalTabs);
     SetLastError(outgoing);
 }
 
@@ -1990,7 +2027,8 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
         // the installed chain returns. The first callback can be another mod.
         bookDeferredEnabled = settings.bookDeferredUnpause && matchesTraceRanges(traceDispatchRanges) &&
                               matchesTraceRanges(bookDeferredRanges) && matchesBookPresentation(chainForeign);
-        bookQueueFallback = bookDeferredEnabled && matchesTraceRanges(bookQueueContext);
+        bookQueueFallback = bookDeferredEnabled && matchesTraceRanges(bookTraceRanges) &&
+                            matchesTraceRanges(bookQueueContext);
         bookAdvanceTraceInstalled = (diagnose || bookQueueFallback) && matchesTraceRanges(movieContext) &&
                                     matchesTraceRanges(stickOwnershipRanges) &&
                                     publishTrace(bookAdvanceSlot, bookAdvanceCode, &traceBookAdvance);

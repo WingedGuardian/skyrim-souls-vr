@@ -48,8 +48,9 @@ MENU_TRACE_RANGES = {
                          (0xF375B0, 0x6F), (0xF209A0, 0xBD), (0xF1B68E, 26)],
     "traceDispatchRanges": [(0xF1AA12, 25), (0xF1AC52, 0xAE), (0xF1B1DA, 43), (0xF1CB10, 0xC3)],
     # Book Update initializes missing textures and completes page setup before
-    # its normal update. The pause setter takes UI, an interned name, and pause.
-    "bookDeferredRanges": [(0x881612, 0x2f), (0x883660, 0x399), (0xF1BF80, 0x14C)],
+    # its normal update. Check the jobs predicate used by the retry and by Update.
+    # The pause setter takes UI, an interned name, and pause.
+    "bookDeferredRanges": [(0x881612, 0x2f), (0x881A2E, 0x3E), (0x883660, 0x399), (0xF1BF80, 0x14C)],
     "bookPresentationRanges": [(0x8819C0, 0x9F4), (0x882F80, 0x6D4)],
     # PollInputDevices can have an entry detour. Its interior still loads
     # the two stock dispatch arguments and resumes after the rel32 call.

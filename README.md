@@ -124,8 +124,10 @@ The headset browse experiment confirmed visible world motion. The measured nativ
 callback rejected mapped tab buttons during parallel jobs. The dev handoff queues the
 rejected physical Tab Left or Tab Right press, then sends the same native UI key pair
 from the current Journal's main-thread movie update after the jobs phase. It expires
-old input and clears the queue on close. Check both directions, selection, and ordinary
-closing. Settings, MCM, and save/load/quit remain unqualified. Include Journal unpausing
+old input and clears the queue on close. Bounded phase records show whether the
+callback reached Main, passed the jobs and UI-lock checks, found the Journal in
+focus, and saw a usable input pool and queue. Check both directions, selection, and
+ordinary closing. Settings, MCM, and save/load/quit remain unqualified. Include Journal unpausing
 in a release only after headset testing verifies tab switching. The distributed INI
 currently keeps Journal paused.
 
@@ -141,8 +143,10 @@ while the stock pause is held. Visual rendering and the native pause release are
 The experimental `BookDeferredUnpause=1` option requires `BookMenu=1` and defaults off.
 It keeps the book's native pause during opening. After a handled native Update, the
 pause is released only when the same stacked book has a page texture, completed page
-setup, and owns the sole pause. A verified movie callback can request a normal Update
-when needed. With foreign chaining enabled, a compatible earlier Book handler can run
+setup, and owns the sole pause. The verified main-thread movie callback can request
+one normal Update per opening after the jobs phase clears and the native page resource
+or texture is ready. The timing log records that request and the first eligible
+stacked Update observed afterward. With foreign chaining enabled, a compatible earlier Book handler can run
 first and forward the update, including powerofthree's Tweaks' Book hook. The
 contract verifies the Book Update and setup bodies around the observed presentation
 changes and can preserve the Tweaks Take-button call.

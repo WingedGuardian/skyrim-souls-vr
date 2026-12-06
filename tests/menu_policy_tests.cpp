@@ -21,6 +21,13 @@ int main() {
     check(!bookCanRelease(bookFlags, 0, true, true), "missing native pause cannot release");
     check(!bookCanRelease(bookFlags, 2, true, true), "paused parent cannot release");
     check(!bookCanRelease(bookFlags | freezeBits, 1, true, true), "unrecognized Book freeze state cannot release");
+    check(!bookCanRequestUpdate(false, false, 1, false, 1), "opening worker cannot spend the Book retry");
+    check(!bookCanRequestUpdate(false, true, 1, true, 2), "active jobs defer the Book retry");
+    check(!bookCanRequestUpdate(false, true, 0, false, 1), "Book retry waits for the native page resource");
+    check(!bookCanRequestUpdate(false, false, 0, true, 2), "Book retry waits for the main thread");
+    check(bookCanRequestUpdate(false, true, 0, true, 2), "Book retry can finish page setup after texture allocation");
+    check(bookCanRequestUpdate(false, true, 0, false, 2), "native Update can turn a loaded resource into a texture");
+    check(!bookCanRequestUpdate(true, true, 0, true, 2), "only one additional Book Update per opening");
     constexpr auto lockFlags = 0x1c1u;
     check(lockCanRelease(lockFlags, 1, true, true), "post-setup main-thread Lockpicking Update can release");
     check(!lockCanRelease(lockFlags, 1, false, true), "Lockpicking worker cannot release");
