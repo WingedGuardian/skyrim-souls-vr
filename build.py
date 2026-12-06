@@ -113,6 +113,7 @@ def main():
                     help='vcpkg "installed" dir, or a "packages" dir with <pkg>_x64-windows-static-md folders')
     ap.add_argument('--vs-version', help='vswhere version range, e.g. "[17.0,18.0)" for Visual Studio 2022')
     ap.add_argument('--toolset', help='MSVC toolset for vcvars, e.g. 14.44 (1.0 was built with 14.44.35207)')
+    ap.add_argument('--release', action='store_true', help='build 2.1.0 with only supported release menu options')
     args = ap.parse_args()
     output = OUT
 
@@ -130,6 +131,8 @@ def main():
            '/D_WIN32_WINNT=0x0602', '/DSPDLOG_COMPILED_LIB', '/DSPDLOG_FMT_EXTERNAL', f'/I{SRC}',
            f'/external:I{args.commonlib / "include"}', f'/external:I{args.commonlib / "extern/openvr/headers"}',
            *[f'/external:I{d}' for d in includes], '/external:W0']
+    release_define = ['/DSOULS_RELEASE_BUILD'] if args.release else []
+    cxx.extend(release_define)
     # Header paths end up in log/assert strings; map them to fixed names so the DLL does not
     # depend on (or reveal) where CommonLibSSE-NG and vcpkg are on the building machine.
     # (/d1trimfile strips the prefix from __FILE__ and std::source_location; /pathmap does not.)
@@ -154,7 +157,7 @@ def main():
 
     for unit in DLL_UNITS:
         run(f'compile-{unit}', 'cl.exe', *cxx, f'/Fo{output / (unit + ".obj")}', SRC / f'{unit}.cpp')
-    run('rc-version', 'rc.exe', '/nologo', f'/fo{output / "version.res"}', SRC / 'version.rc')
+    run('rc-version', 'rc.exe', '/nologo', *release_define, f'/fo{output / "version.res"}', SRC / 'version.rc')
     dll = output / 'SkyrimSoulsVRInventory.dll'
     run('link-dll', 'link.exe', '/DLL', *link, f'/OUT:{dll}', *[output / f'{u}.obj' for u in DLL_UNITS],
         output / 'version.res')
@@ -182,7 +185,7 @@ def main():
     ini = dll.with_suffix('.ini')
     loader = {}
     journal_only = '[General]\nControllerMenus=1\n' + ''.join(f'{key}=0\n' for key in MENU_KEYS)
-    journal_cases = [
+    dev_cases = [
         ('journal-default-stock', journal_only, True, 0),
         ('journal-old-probe-keys-ignored', journal_only + 'JournalProbe=1\nJournalHeadsetProbe=1\n', True, 0),
         ('journal-trace-only', journal_only + 'JournalInputTrace=1\n', True, 0),
@@ -194,6 +197,8 @@ def main():
         ('menu-trace-stock', journal_only + 'MenuDiagnostics=1\nJournalInputTrace=1\n', True, 0),
         ('menu-trace-master-disabled', '[General]\nControllerMenus=0\nMenuDiagnostics=1\n', True, 0),
         ('menu-trace-invalid', journal_only + 'MenuDiagnostics=yes\n', False, 0),
+    ]
+    priority_cases = [
         ('controller-priority-on', '[General]\nControllerMenus=1\nMenuControllerPriority=1\n', True, 1),
         ('controller-priority-without-menu', journal_only + 'MenuControllerPriority=1\n', True, 0),
         ('controller-priority-invalid', journal_only + 'MenuControllerPriority=yes\n', False, 0),
@@ -205,17 +210,33 @@ def main():
         ('book-deferred-invalid', journal_only + 'BookDeferredUnpause=yes\n', False, 0),
     ]
     dev_profile = (HERE / 'tools/SkyrimSoulsVRInventory.dev.ini').read_text(encoding='utf-8')
-    dev_case = [('dev-all-menus', dev_profile, True, 1)]
-    for label, text, loads, pools in LOADER_CASES + journal_cases + book_cases + dev_case:
+    cases = LOADER_CASES + priority_cases
+    if args.release:
+        excluded = ('BookMenu', 'BookDeferredUnpause', 'LockpickingMenu', 'TrainingMenu',
+                    'JournalBrowseExperiment', 'JournalInputTrace', 'MenuDiagnostics')
+        excluded_cases = {f'{case}-{name.lower()}' for case in ('only', 'invalid') for name in excluded}
+        cases = [(name, ini, True, int(name.startswith('invalid-'))) if name in excluded_cases
+                 else (name, ini, ok, pools) for name, ini, ok, pools in cases]
+        public_ini = (HERE / 'dist/SKSE/Plugins/SkyrimSoulsVRInventory.ini').read_text(encoding='utf-8')
+        no_menus = '[General]\nControllerMenus=1\n'
+        no_menus += ''.join(f'{key}=0\n' for key in MENU_KEYS if key not in excluded)
+        no_menus += ''.join(f'{key}=1\n' for key in excluded)
+        cases += [('release-ini', public_ini, True, 1), ('release-nonshipping-keys-ignored', no_menus, True, 0)]
+    else:
+        cases += dev_cases + book_cases + [('dev-all-menus', dev_profile, True, 1)]
+    for label, text, loads, pools in cases:
         ini.write_text(text)
         result = json.loads(run(f'loader-{label}', output / 'config_loader_host.exe',
                                 'valid-config' if loads else 'bad-config', dll))
-        if bool(result['load']) != loads or result['pools'] != pools:
+        if not result['info_valid'] or bool(result['load']) != loads or result['pools'] != pools:
             raise SystemExit(f'loader case {label}: expected load={loads} pools={pools}, got {result}')
+        if args.release and label in ('product', 'release-ini') and result['pool_bytes'] != 160:
+            raise SystemExit(f'loader case {label}: controller priority did not reserve its trampoline')
         loader[label] = 'pass'
     ini.unlink()
 
     report = {'dll': dll.name, 'dll_sha256': sha256(dll), 'msvc': env['VCToolsVersion'],
+              'profile': 'release-2.1.0' if args.release else 'development',
               'windows_sdk': env.get('WindowsSDKVersion', '').strip('\\'), 'tests': tests, 'loader_cases': loader,
               'commonlib_lib_sha256': sha256(args.commonlib_lib)}
     (output / 'build-report.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')

@@ -4,6 +4,7 @@
 #include <charconv>
 #include <SimpleIni.h>
 #include "loader.hpp"
+#include "version.hpp"
 #include "menu_policy.hpp"
 #include "native_phase.hpp"
 
@@ -88,6 +89,11 @@ Why config(){
             result = !std::strcmp(value, "1");
             return true;
         };
+#ifdef SOULS_RELEASE_BUILD
+        constexpr bool priorityDefault = true;
+#else
+        constexpr bool priorityDefault = false;
+#endif
         bool enabled{}, legacyMagic{}, legacyStickGuard{};
         if (!readSwitch("ControllerMenus", false, enabled) ||
             !readSwitch("MagicUnpause", false, legacyMagic) ||
@@ -99,15 +105,17 @@ Why config(){
             !readSwitch("BarterMenu", true, menus.barter) ||
             !readSwitch("GiftMenu", true, menus.gift) ||
             !readSwitch("Pickpocket", true, menus.pickpocket) ||
+            !readSwitch("FollowerGear", false, menus.followerGear) ||
+#ifndef SOULS_RELEASE_BUILD
             !readSwitch("BookMenu", false, menus.book) ||
             !readSwitch("BookDeferredUnpause", false, menus.bookDeferredUnpause) ||
             !readSwitch("LockpickingMenu", false, menus.lockpicking) ||
             !readSwitch("TrainingMenu", false, menus.training) ||
-            !readSwitch("FollowerGear", false, menus.followerGear) ||
             !readSwitch("JournalBrowseExperiment", false, menus.journalBrowseExperiment) ||
             !readSwitch("JournalInputTrace", false, menus.journalInputTrace) ||
             !readSwitch("MenuDiagnostics", false, menus.menuDiagnostics) ||
-            !readSwitch("SuppressJumpAndCrouchInMenus", false, legacyStickGuard) ||
+#endif
+            !readSwitch("SuppressJumpAndCrouchInMenus", priorityDefault, legacyStickGuard) ||
             !readSwitch("MenuControllerPriority", legacyStickGuard, menus.menuControllerPriority) ||
             !readSwitch("SkyUIControllerGate", true, skyuiControllerGate) ||
             !readSwitch("ChainForeignHandlers", true, chainForeignHandlers))
@@ -134,7 +142,7 @@ bool refuse(Why reason) noexcept {why=static_cast<std::uint32_t>(reason);phase=s
 extern "C" __declspec(dllexport) bool SKSEPlugin_Query(const SKSE::QueryInterface* api,SKSE::PluginInfo* info) noexcept {
     ++soulsLoader::queries;
     if(!info)return false;
-    info->infoVersion=SKSE::PluginInfo::kVersion;info->name="SkyrimSoulsVRInventory";info->version=(1u<<24)|(1u<<4);  // 1.0.1
+    info->infoVersion=SKSE::PluginInfo::kVersion;info->name="SkyrimSoulsVRInventory";info->version=SOULS_VERSION_PACKED;
     return soulsLoader::valid(api)==soulsLoader::Why::none;
 }
 extern "C" __declspec(dllexport) bool SKSEPlugin_Load(const SKSE::LoadInterface* api) noexcept {

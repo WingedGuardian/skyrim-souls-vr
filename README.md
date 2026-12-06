@@ -1,9 +1,9 @@
 # Skyrim Souls VR
 
-The 2.0 development build is an SKSE plugin for **Skyrim VR 1.4.15**. It has independent pause switches
-for the item selector (TweenMenu), Inventory, Magic, Favorites, Containers, Barter, Gift, and
-Pickpocketing. The next development pass adds opt-in switches for book reading, lockpicking,
-training and follower gear sharing.
+Skyrim Souls VR is an SKSE plugin for **Skyrim VR 1.4.15**. Version 2.1 gives focused
+menus priority over gameplay controller input and adds optional unpaused follower
+gear exchange. It retains independent pause switches for the item selector (TweenMenu),
+Inventory, Magic, Favorites, Containers, Barter, Gift, and Pickpocketing.
 
 Skyrim VR only. The plugin checks the exact engine bytes it changes before it changes them; on any
 other executable, or when it cannot qualify a handler, it leaves the affected menus
@@ -14,13 +14,11 @@ stock and logs why in `SkyrimSoulsVR-controller-menus.log`.
 The released selector, Inventory, and Magic behavior passed headset testing, including repeated Magic
 and Inventory switching. Container and barter were checked for controller-input regressions.
 Merchant unpausing and pickpocket walk-away closing passed headset testing. Walk-away closing for
-ordinary containers, merchants, and gifts still needs headset verification. The development build's
-native Book Menu opened, advanced world time, and closed in a headless test. Headset testing found
-that Books and Lockpicking can stall before becoming usable. Lockpicking also showed incorrect
-motion and minigame behavior. The experimental switches now keep the stock pause for openings
-whose native initialization is incomplete. Both switches default to off. Training and follower gear
-sharing still need headset acceptance. Journal/settings/MCM and confirmation and tutorial popups use stock pause
-behavior by default.
+ordinary containers, merchants, and gifts still needs headset verification. The 2.1
+headset tests confirmed hard stick deflection no longer jumps or crouches in the menus
+tried and that ordinary follower trade accepts input with dialogue still open.
+The 2.1 release retains stock pause behavior for Books, Lockpicking, Training,
+Journal/settings/MCM, confirmation boxes, and tutorial popups.
 
 ### SkyUI VR controller gate
 
@@ -63,12 +61,10 @@ ContainerMenu=1
 BarterMenu=1
 GiftMenu=1
 Pickpocket=1
-; Development switches. Keep off outside a test until in-game acceptance is complete.
-BookMenu=0
-BookDeferredUnpause=0
-LockpickingMenu=0
-TrainingMenu=0
+; Optional unpaused ordinary follower gear exchange
 FollowerGear=0
+; Keep controller input in the focused menu
+MenuControllerPriority=1
 ; Distance in metres (0 disables distance-based closing)
 AutoCloseDistance=3.0
 ; SkyUI VR controller gate (default 1; only set 0 to diagnose)
@@ -83,9 +79,8 @@ and Inventory are enabled, their handler installation remains paired. `Container
 looting and container theft. `Pickpocket` controls the separate pickpocket mode. `FollowerGear`
 currently identifies native NPC gear exchanges by the player's teammate flag. Quest scripts can
 also set this flag. Diplomatic Immunity sets it on the hidden gear recipient before forcing the
-actor's inventory open. Ordinary follower trade and forced quest handovers both need to work when
-FollowerGear is enabled. The four development menu switches default to off when omitted from an
-older INI.
+actor's inventory open. Ordinary follower trade passed headset testing. That forced
+quest handover remains unverified, so follower unpausing is opt-in.
 
 Auto-close applies to enabled Containers, Barter, Gift and Pickpocketing. It arms after the player
 comes within range of the current target. An opening with an unresolved or ambiguous target keeps
@@ -122,7 +117,8 @@ button presses and after held sticks return to neutral. The game retains its exi
 and scheduling behavior. The old `SuppressJumpAndCrouchInMenus` setting is accepted when
 `MenuControllerPriority` is omitted. With `ChainForeignHandlers=1`, controller priority
 preserves an existing executable input-dispatch callback at the verified native call.
-The option defaults off pending headset acceptance.
+Version 2.1 enables this option by default. The development build allows it to be
+selected independently.
 
 The headset browse experiment confirmed visible world motion. The measured native input
 callback rejected mapped tab buttons during parallel jobs. The dev handoff queues the
@@ -188,10 +184,10 @@ compatibility route armed. Verify transfer and closing while Dialogue is still o
 
    (Release, `ENABLE_SKYRIM_VR=ON`, SE/AE off, MultiThreadedDLL, Ninja.)
 
-2. Build and test the plugin:
+2. Build and test the 2.1 release plugin. Omit `--release` for development testing:
 
    ```
-   python build.py --commonlib <CommonLibSSE-NG source> --commonlib-lib <build dir>/CommonLibSSE.lib
+   python build.py --release --commonlib <CommonLibSSE-NG source> --commonlib-lib <build dir>/CommonLibSSE.lib
                    --vcpkg <vcpkg root>/packages --vs-version "[17.0,18.0)" --toolset 14.44
    ```
 
