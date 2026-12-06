@@ -29,6 +29,10 @@ int main() {
     check(bookCanRequestUpdate(false, true, 0, false, 2), "native Update can turn a loaded resource into a texture");
     check(!bookCanRequestUpdate(true, true, 0, true, 2), "only one additional Book Update per opening");
     constexpr auto lockFlags = 0x1c1u;
+    check(lockCanRequestUpdate(lockFlags, 1, false), "still-paused Lockpicking can request native setup");
+    check(!lockCanRequestUpdate(lockFlags, 1, true), "natural Lockpicking setup prevents another Update");
+    check(!lockCanRequestUpdate(lockFlags | freezeBits, 1, false), "unexpected freeze state blocks setup fallback");
+    check(!lockCanRequestUpdate(lockFlags, 2, false), "Lockpicking fallback waits while a parent owns pause");
     check(lockCanRelease(lockFlags, 1, true, true), "post-setup main-thread Lockpicking Update can release");
     check(!lockCanRelease(lockFlags, 1, false, true), "Lockpicking worker cannot release");
     check(!lockCanRelease(lockFlags, 1, true, false), "Lockpicking startup retains pause");
@@ -218,11 +222,18 @@ int main() {
           "tab presses replay in order");
     for (unsigned i = 0; i < 8; ++i) check(tabs.post(journalOpening, leftTab, 200), "bounded tab input queue");
     check(!tabs.post(journalOpening, rightTab, 201), "full input queue does not evict earlier input");
-    check(!tabs.take(journalOpening, 451), "stale tab presses expire without delivery");
-    check(tabs.post(journalOpening, leftTab, 500), "reopened sequence accepts input");
+    unsigned expired{};
+    check(!tabs.take(journalOpening, 451, &expired) && expired == 8,
+          "stale tab presses expire and are counted without delivery");
+    check(tabs.post(journalOpening, leftTab, 452) && tabs.post(journalOpening, rightTab, 454),
+          "fresh press accepted after expiration");
+    expired = 0;
+    check(tabs.take(journalOpening, 703, &expired) == rightTab && expired == 1,
+          "expired head is skipped before delivering a fresh press");
+    check(tabs.post(journalOpening, leftTab, 800), "reopened sequence accepts input");
     tabs.reset();
     tabs.reset(journalOpening);
-    check(!tabs.take(journalOpening, 501), "same cached Journal does not inherit an earlier opening's input");
+    check(!tabs.take(journalOpening, 801), "same cached Journal does not inherit an earlier opening's input");
 
     unsigned journalFlags = journalStockFlags;
     check(applyJournalProbe(journalFlags, 3, 0, true, true, true, 0) == Decision::forwarded

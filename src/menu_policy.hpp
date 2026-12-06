@@ -89,6 +89,10 @@ constexpr bool bookCanRequestUpdate(bool requested, bool nativeMainThread, int j
     return !requested && nativeMainThread && jobs == 0 && (pageTexture || loadState == 2);
 }
 
+constexpr bool lockCanRequestUpdate(std::uint32_t flags, std::uint32_t pauses, bool initialized) noexcept {
+    return initializedMenuCanRelease(flags, pauses, !initialized);
+}
+
 constexpr bool lockCanRelease(std::uint32_t flags, std::uint32_t pauses, bool nativeMainThread,
                               bool initialized) noexcept {
     return initializedMenuCanRelease(flags, pauses, nativeMainThread && initialized);
@@ -132,13 +136,14 @@ struct JournalTabs {
         return true;
     }
 
-    unsigned take(std::uintptr_t identity, std::uint64_t now) noexcept {
+    unsigned take(std::uintptr_t identity, std::uint64_t now, unsigned* expired = nullptr) noexcept {
         if (!identity || identity != opening) return 0;
         while (count) {
             const auto tap = taps[0];
             for (std::size_t i = 1; i < count; ++i) taps[i - 1] = taps[i];
             --count;
             if (now - tap.at <= 250) return tap.key;
+            if (expired) ++*expired;
         }
         return 0;
     }

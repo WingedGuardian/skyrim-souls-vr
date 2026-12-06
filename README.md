@@ -123,19 +123,12 @@ Version 2.1 enables this option by default. The development build allows it to b
 selected independently.
 
 The headset browse experiment confirmed visible world motion. Skyrim rejected
-mapped tab presses during its parallel jobs. The development handoff buffers
-the rejected physical Tab Left or Tab Right press and submits the native key
-pair on Main after the jobs join. It tries the native UI locks without waiting
-and checks that the same unpaused Journal still owns focus. A stale press
-expires or is cleared when Journal closes. The log records whether the frame
-reached the delivery checks and whether the key pair was queued. With
-`ChainForeignHandlers=1`, the frame hook also forwards the exact Engine Fixes
-ScrapHeap replacement. It verifies the surrounding native frame and job join
-in both cases. The queue check also recognizes SKSEVR's standard UI-task
-wrapper when it forwards to the stock routine and the surrounding dispatcher
-and pool reset match. Neither the Journal movie callback nor the regular SKSE task
-queue reliably reached Main
-while the Journal was open in the headless checks.
+mapped tab presses during its parallel jobs. The developer build buffers fresh
+physical Tab Left and Tab Right presses and sends the native key-down and key-up
+to the same focused Journal movie after the stock UI queue drains. It verifies
+the native UI locks and Scaleform input route, and forwards the
+original UI command callback, including the recognized SKSEVR wrapper. Buffered
+presses expire after 250 ms or are cleared when Journal closes.
 
 Check both directions, selection, and ordinary closing. Settings, MCM, and
 save/load/quit remain unqualified. Include Journal unpausing in a release only
@@ -166,9 +159,11 @@ page turns, close and reopen, and how long the initial pause feels both for plac
 books and books opened from Inventory.
 
 Lockpicking keeps the startup pause until the original menu completes setup on the
-game's main thread. With foreign chaining enabled, its check also recognizes the
-Engine Fixes angle guard while leaving that call in place. Both native model handles
-must be ready before the menu releases its own pause through the native UI setter.
+game's main thread. If setup is still pending, the verified post-join frame can run
+one ordinary Update for the same paused opening under the native UI locks. With
+foreign chaining enabled, the checks preserve the Engine Fixes angle guard and
+recognized ScrapHeap replacement. Both native model handles must be ready before
+the menu releases its own pause through the native UI setter.
 The native minigame still handles pick positioning, tension, breakage, and success.
 Check that a wrong pick position resists opening and the correct position succeeds.
 The native VR tension axis uses its magnitude. The sign of the pick-position axis
