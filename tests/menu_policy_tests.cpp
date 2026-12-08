@@ -193,20 +193,25 @@ int main() {
     check(journalDiagnostics.any(), "an explicit browse experiment requests a menu change");
     for (const unsigned result : {0u, 2u}) {
         unsigned flags = journalStockFlags;
-        check(applyJournalProbe(flags, 1, result, true, true, true, 0) == Decision::changed,
+        check(applyJournalProbe(flags, 1, result, true, true, true, 0, true) == Decision::changed,
               "known initial Journal Show is admitted");
         check(flags == (journalStockFlags & ~journalClearedFlags), "Journal changes only its two verified flags");
     }
     for (const unsigned stock : {journalStockFlags | onStackBit, journalStockFlags | 0x1000000u,
                                  journalStockFlags & ~0x20u, journalStockFlags & ~pauseBit}) {
         unsigned flags = stock;
-        check(applyJournalProbe(flags, 1, 0, true, true, true, 0) == Decision::forwarded && flags == stock,
+        check(applyJournalProbe(flags, 1, 0, true, true, true, 0, true) == Decision::forwarded && flags == stock,
               "Journal unfamiliar state forwarded unchanged");
     }
     for (unsigned mask = 0; mask < 8; ++mask) {
         unsigned flags = journalStockFlags;
-        check(applyJournalProbe(flags, 1, 0, mask & 1, mask & 2, mask & 4, mask == 7) == Decision::forwarded
+        check(applyJournalProbe(flags, 1, 0, mask & 1, mask & 2, mask & 4, mask == 7, true) == Decision::forwarded
                   && flags == journalStockFlags, "Journal requires all ownership checks and no paused parent");
+    }
+    for (const unsigned result : {0u, 2u}) {
+        unsigned flags = journalStockFlags;
+        check(applyJournalProbe(flags, 1, result, true, true, true, 0, false) == Decision::forwarded
+                  && flags == journalStockFlags, "refused tab handoff keeps the stock Journal pause");
     }
     JournalTabs tabs;
     constexpr std::uintptr_t journalOpening = 400;
@@ -237,9 +242,9 @@ int main() {
     check(!tabs.take(journalOpening, 801), "same cached Journal does not inherit an earlier opening's input");
 
     unsigned journalFlags = journalStockFlags;
-    check(applyJournalProbe(journalFlags, 3, 0, true, true, true, 0) == Decision::forwarded
+    check(applyJournalProbe(journalFlags, 3, 0, true, true, true, 0, true) == Decision::forwarded
               && journalFlags == journalStockFlags, "Journal Hide is forwarded unchanged");
-    check(applyJournalProbe(journalFlags, 1, 1, true, true, true, 0) == Decision::ignoredShow
+    check(applyJournalProbe(journalFlags, 1, 1, true, true, true, 0, true) == Decision::ignoredShow
               && journalFlags == journalStockFlags, "Journal ignored Show is forwarded unchanged");
     DistanceClose distance;
     distance.begin();

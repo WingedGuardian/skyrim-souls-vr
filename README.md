@@ -95,6 +95,10 @@ its normal manual close. A queued close is canceled if the target changes, the p
 range, or the menu has since reopened. An unsupported native close path leaves auto-close inactive
 and logs the reason. Follower gear sharing uses normal manual close.
 
+Release builds ignore the development-only keys `LockpickingMenu`, `TrainingMenu`,
+`BookDeferredUnpause`, `JournalBrowseExperiment`, `JournalInputTrace` and `MenuDiagnostics`;
+Lockpicking and Training keep their stock pause.
+
 Values are `0` or `1`. Comments go on their own line: a comment after a value makes the value invalid.
 Any invalid value is refused and the plugin stays inactive rather than guessing; `sksevr.log` then
 reports the plugin as incompatible during load. Logs are in
@@ -116,7 +120,7 @@ The development build supports the ordinary menu options and the Journal diagnos
 
 `JournalBrowseExperiment=1` enables guarded unpausing and can run together with `JournalInputTrace=1`. Both modes accept the normal Windows desktop (`Default`) and toolkit private test desktops. The experiment requires an exact stock opening with no paused parent.
 
-`MenuControllerPriority=1` enables the experimental controller focus handoff. The focused
+`MenuControllerPriority=1` enables the controller focus handoff. The focused
 interactive menu owns controller events for the entire native input batch, including the
 event that closes it. Keyboard and mouse events continue along their original routing.
 Controller priority follows menus Souls unpaused and stock paused menus with an input context.
@@ -134,17 +138,19 @@ selected independently.
 The headset browse experiment confirmed visible world motion. Skyrim rejected
 mapped tab presses during its parallel jobs. Souls buffers fresh
 physical Tab Left and Tab Right presses and sends the native key-down and key-up
-to the same focused Journal movie after the stock UI queue drains. It verifies
+to the same focused Journal movie at the native UI command drain, just before the
+stock queue is processed. It verifies
 the native UI locks and Scaleform input route, and forwards the
 original UI command callback, including the recognized SKSEVR wrapper. Buffered
-presses expire after 250 ms or are cleared when Journal closes.
+presses expire after 250 ms or are cleared when Journal closes. If the tab handoff
+cannot install, Journal keeps its stock pause.
 
 Journal tab switching passed headset testing. Settings, MCM, and save/load/quit
 remain unqualified. Set `JournalMenu=0` for the original paused behavior.
 
 `MenuDiagnostics=1` enables bounded observation of Book and Lockpicking native Show and Update, signed Lockpicking stick input, and the native jump and crouch stick callbacks while Journal, Inventory, or a Container Menu is open. It also requires `ControllerMenus=1` and defaults off. A Book sample records the native startup state and whether a page texture exists. A Lockpicking sample records the current and expected initialization thread, initialization state, and native pick and lock angles. The traces can run with stock or experimental menu flags and forward the original input and message calls. A jump or crouch latch transition shows native handler state and should be compared with visible gameplay. Use the same DLL and controller settings in both comparisons.
 
-When \`MenuDiagnostics=1\`, \`FollowerGear=1\`, and native controller priority is active, the same log also traces verified follower exchanges on either desktop. It records whether Dialogue and the trade are open, their requested input contexts, and a bounded sample of physical controller actions before and after the native input batch. These records show changes anywhere in the batch chain. The trade and dialogue context fields describe the menus' requests. The stock context stack's top entry is recorded when the context reader's native byte checks pass (\`4294967295\` means unavailable). Use the trace alongside actual navigation and item-transfer results.
+When `MenuDiagnostics=1`, `FollowerGear=1`, and native controller priority is active, the same log also traces verified follower exchanges on either desktop. It records whether Dialogue and the trade are open, their requested input contexts, and a bounded sample of physical controller actions before and after the native input batch. These records show changes anywhere in the batch chain. The trade and dialogue context fields describe the menus' requests. The stock context stack's top entry is recorded when the context reader's native byte checks pass (`4294967295` means unavailable). Use the trace alongside actual navigation and item-transfer results.
 
 When Book is enabled with menu diagnostics, a verified native Book movie callback measures
 milliseconds from the native paused insertion event to the first observed frame advance and page

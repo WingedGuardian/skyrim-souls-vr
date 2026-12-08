@@ -157,9 +157,10 @@ constexpr std::uint32_t journalStockFlags = 0x40f2b;
 constexpr std::uint32_t journalClearedFlags = pauseBit | 0x20;
 constexpr Decision applyJournalProbe(std::uint32_t& flags, unsigned message, unsigned result,
                                      bool stockInsertion, bool matchesMenu, bool ownsLocks,
-                                     std::uint32_t stackPauses) noexcept {
-    // Restrict the experiment to the known initial Journal state with no paused parent.
-    if (flags != journalStockFlags || stackPauses != 0) return Decision::forwarded;
+                                     std::uint32_t stackPauses, bool tabHandoff) noexcept {
+    // Restrict the change to the known initial Journal state with no paused parent.
+    // Without the tab handoff an unpaused Journal cannot change tabs: keep the stock pause.
+    if (!tabHandoff || flags != journalStockFlags || stackPauses != 0) return Decision::forwarded;
     auto candidate = flags & ~0x20u;
     const auto decision = applyShow(candidate, message, result, stockInsertion, matchesMenu, ownsLocks);
     if (decision == Decision::changed) flags = candidate;

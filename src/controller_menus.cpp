@@ -525,7 +525,7 @@ __declspec(noinline) RE::UI_MESSAGE_RESULTS bridge(RE::IMenu* menu, RE::UIMessag
         auto after = before;
         const auto action = &target == &journal
             ? applyJournalProbe(after, message.type.underlying(), static_cast<unsigned>(result),
-                                ready, nameMatches, true, ui->numPausesGame)
+                                ready, nameMatches, true, ui->numPausesGame, journalTabHandoff)
             : applyShow(after, message.type.underlying(), static_cast<unsigned>(result), ready, nameMatches, true);
         if (action == Decision::changed) {
             target.openedIdentity = reinterpret_cast<std::uintptr_t>(menu);
@@ -823,7 +823,10 @@ public:
         if (ui && ui == registeredUi)
             controllerFocus.store(updateMenuFocus(controllerFocus.load(std::memory_order_relaxed),
                                                  focusedMenu(*ui, true) != nullptr), std::memory_order_release);
+        else if (focusSkips.fetch_add(1, std::memory_order_relaxed) < 4)
+            record("Menu focus refresh skipped: UI locks not held on this thread\n");
     }
+    std::atomic<unsigned> focusSkips{};
 
     std::atomic<unsigned> open{};
     std::atomic<bool> trace{};
@@ -2271,15 +2274,14 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
     if (settings.journalBrowseExperiment) {
         const bool verified = rangeMatches(image + journalFlags.rva, journalFlags.bytes.data(), journalFlags.bytes.size());
         const bool enabled = onJournalProbeDesktop() && verified && publishIndividual<journal>(false);
-        record(enabled ? "Journal Menu enabled for a browse experiment\n"
-                       : "Journal Menu browse experiment refused; stock pause retained\n");
         journalTabHandoff = enabled && journalInputHooks &&
                             matchesTraceRanges(journalTabRanges, "Journal tab or UI dispatch contract differs") &&
                             matchesTraceRanges(stickOwnershipRanges, "Journal input ownership differs") &&
                             installJournalDrainHandoff();
-        if (enabled)
-            record(journalTabHandoff ? "Journal dispatcher tab handoff armed\n"
-                                     : "Journal dispatcher tab handoff refused\n");
+        // The bridge only unpauses Journal when the tab handoff is armed.
+        record(!enabled             ? "Journal Menu left stock\n"
+               : journalTabHandoff ? "Journal Menu enabled\n"
+                                   : "Journal tab handoff refused; Journal Menu left stock\n");
     }
     if (bookAdvanceTraceInstalled && !menuSinkInstalled) registeredUi->AddEventSink(&stickTraceMenus);
     installDistance();
