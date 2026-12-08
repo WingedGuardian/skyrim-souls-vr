@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  COMMONLIB_SHA: 729c75cdae6d9917a62e4175e369d71ba3e94a52
+  MINHOOK_SHA: c3fcafdc10146beb5919319d0683e44e3c30d537
+  VCPKG_SHA: a0400024711b283056538ac19ced80b91a83c24c
+  TRIPLET: x64-windows-static-md
+
+jobs:
+  build-and-test:
+    # VS 2022 with the MSVC 14.44 toolset the release is built with.
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: souls
+
+      - name: Fetch CommonLibSSE-NG and minhook at the pinned commits
+        shell: bash
+        run: |
+          set -euo pipefail
+          fetch() {  # $1 repo, $2 commit, $3 dir
+            git init -q "$3"
+            git -C "$3" fetch -q --depth 1 "https://github.com/$1.git" "$2"
+            git -C "$3" checkout -q FETCH_HEAD
+          }
+          fetch alandtse/CommonLibVR "$COMMONLIB_SHA" deps/CommonLibSSE-NG
+          git -C deps/CommonLibSSE-NG submodule update --init --depth 1 extern/openvr
+          fetch TsudaKageyu/minhook "$MINHOOK_SHA" deps/minhook
+
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-archives
+          key: vcpkg-${{ env.VCPKG_SHA }}-${{ env.TRIPLET }}-v1
+
+      - name: Install vcpkg packages at the pinned vcpkg commit
+        shell: bash
+        env:
+          VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}/vcpkg-archives
+        run: |
+          set -euo pipefail
+          mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
+          git init -q deps/vcpkg
+          git -C deps/vcpkg fetch -q --depth 1 https://github.com/microsoft/vcpkg.git "$VCPKG_SHA"
+          git -C deps/vcpkg checkout -q FETCH_HEAD
+          ./deps/vcpkg/bootstrap-vcpkg.bat -disableMetrics
+          ./deps/vcpkg/vcpkg.exe install spdlog fmt directxtk directxmath rapidcsv simpleini \
+            --classic --triplet "$TRIPLET"
+
+      - name: Build CommonLibSSE-NG (VR, Release)
+        shell: bash
+        run: |
+          python souls/tools/build_commonlib.py --commonlib deps/CommonLibSSE-NG --hde64 deps/minhook \
+            --vcpkg deps/vcpkg --out deps/commonlib-build
+
+      - name: Build the release plugin and run the offline tests
+        shell: bash
+        run: |
+          cd souls
+          python build.py --release --commonlib ../deps/CommonLibSSE-NG \
+            --commonlib-lib ../deps/commonlib-build/CommonLibSSE.lib \
+            --vcpkg ../deps/vcpkg/packages --vs-version "[17.0,18.0)" --toolset 14.44
+
+      - name: Report
+        if: always()
+        shell: bash
+        run: |
+          cd souls/build
+          sha256sum SkyrimSoulsVRInventory.dll 2>/dev/null || true
+          cat build-report.json 2>/dev/null || true
+
+      - name: Upload build report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-report
+          path: |
+            souls/build/build-report.json
+            souls/build/SkyrimSoulsVRInventory.dll
+            deps/commonlib-build/souls-*.log
+          if-no-files-found: ignore
