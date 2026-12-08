@@ -216,9 +216,10 @@ compatibility route armed. Verify transfer and closing while Dialogue is still o
    ```
 
 * vcpkg `x64-windows-static-md`: spdlog 1.17.0, fmt 12.2.0, directxtk, directxmath, rapidcsv, simpleini.
-* The released DLL was built with MSVC 14.44.35207 (VS 2022) and Windows SDK 10.0.26100.0. With those
-  inputs these two steps reproduce the released DLL byte for byte, wherever the folders are (both scripts
-  strip the folder prefixes from embedded source names). Newer toolsets also build and pass the tests but
+* The released DLL was built with MSVC 14.44.35207 (VS 2022) and Windows SDK 10.0.26100.0. Step 2
+  rebuilds the same DLL byte for byte from the same CommonLibSSE.lib and vcpkg package builds, wherever
+  the folders are (both scripts strip the folder prefixes from embedded source names). A CommonLib or
+  vcpkg build made on another machine, or with other toolsets, builds and passes the tests but can
   produce different bytes.
 
 `build.py` also builds and runs the offline tests: the native runtime, inventory and menu policy,
