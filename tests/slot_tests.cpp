@@ -199,7 +199,7 @@ void testFollowerTraceSamples() {
 }
 
 unsigned focusMenuCalls{}, focusGameplayCalls{}, focusMarks{}, focusReleases{}, foreignBatches{};
-bool menuFirst{}, closeDuringDelivery{}, nativeAdmitsGameplay{true};
+bool menuFirst{}, closeDuringDelivery{}, nativeAdmitsGameplay{true}, skipPlayerListener{};
 void* fixtureControls{};
 InputEvent* fixtureEvent{};
 
@@ -221,29 +221,12 @@ bool fakeInputAdmission(void* controls) {
     expect(controls == fixtureControls && GetLastError() == 810, "stock admission keeps its control and error arguments");
     return nativeAdmitsGameplay;
 }
-void fakeInputFanout(void* source, InputEvent* const* events) {
-    expect(source == fixtureControls && events && *events == fixtureEvent, "fanout keeps the shared event pointer");
-    auto menu = [] {
-        ++focusMenuCalls;
-        if (closeDuringDelivery)
-            controllerFocus.store(updateMenuFocus(controllerFocus.load(), false));
-    };
-    if (menuFirst) menu();
-    if (admitPlayerInput(fixtureControls) && *events) dispatchPlayerInput(fixtureControls, *events);
-    if (!menuFirst) menu();
-    SetLastError(812);
-}
-
-void fakeExistingInputHook(void* source, InputEvent* const* events) {
-    ++foreignBatches;
-    fakeInputFanout(source, events);
-}
-
-InputWord encodeFixtureBatchCall(std::uintptr_t site, std::uintptr_t destination) {
-    InputWord word = stockInputBatchWord;
-    const auto relative = static_cast<std::int32_t>(destination - site - 6);
-    std::memcpy(word.data() + 2, &relative, sizeof(relative));
-    return word;
+RE::BSEventNotifyControl fakeMenuListener(void*, InputEvent* const* events, RE::BSTEventSource<InputEvent*>*) {
+    expect(events && *events == fixtureEvent, "menu receives the original input list");
+    ++focusMenuCalls;
+    if (closeDuringDelivery)
+        controllerFocus.store(updateMenuFocus(controllerFocus.load(), false));
+    return RE::BSEventNotifyControl::kContinue;
 }
 
 RE::BSEventNotifyControl fakeStockMenuInput(void*, InputEvent* const* events, RE::BSTEventSource<InputEvent*>*) {
@@ -259,48 +242,68 @@ void testDialogueTradeHandoff(ControllerEventFixture& button) {
     using Return = RE::BSEventNotifyControl;
     auto saved = reinterpret_cast<MenuInput>(image + menuInputNative);
     dialogueContinuation = &saved;
-    dialogueMenuInput.store(&fakeDialogueMenuInput);
+    originalMenuInput.store(&fakeDialogueMenuInput);
     dialogueTradeInstalled = true;
     fixtureEvent = button.event();
     followerTradeOwnsContext.store(true);
-    expect(routeFollowerMenuInput(nullptr, &fixtureEvent, nullptr) == Return::kStop,
+    expect(deliverMenuInput(nullptr, &fixtureEvent, nullptr, false) == Return::kStop,
            "input outside the native batch keeps the dialogue handler");
     {
-        const InputBatch batch(controllerFocus.load());
-        expect(routeFollowerMenuInput(nullptr, &fixtureEvent, nullptr) == Return::kContinue,
+        expect(deliverMenuInput(nullptr, &fixtureEvent, nullptr, true) == Return::kContinue,
                "owned follower trade routes physical controls to the native menu handler");
         dialogueTradeInstalled = false;
-        expect(routeFollowerMenuInput(nullptr, &fixtureEvent, nullptr) == Return::kStop,
+        expect(deliverMenuInput(nullptr, &fixtureEvent, nullptr, true) == Return::kStop,
                "partial publication remains forwarding-only");
         dialogueTradeInstalled = true;
         button.device = 0;
-        expect(routeFollowerMenuInput(nullptr, &fixtureEvent, nullptr) == Return::kStop,
+        expect(deliverMenuInput(nullptr, &fixtureEvent, nullptr, true) == Return::kStop,
                "keyboard events reach the original dialogue handler");
         button.device = 3;
         followerTradeOwnsContext.store(false);
-        expect(routeFollowerMenuInput(nullptr, &fixtureEvent, nullptr) == Return::kStop,
+        expect(deliverMenuInput(nullptr, &fixtureEvent, nullptr, true) == Return::kStop,
                "ordinary dialogue keeps its input handling");
         followerTradeOwnsContext.store(true);
         saved = &fakeDialogueMenuInput;
-        expect(routeFollowerMenuInput(nullptr, &fixtureEvent, nullptr) == Return::kStop,
+        expect(deliverMenuInput(nullptr, &fixtureEvent, nullptr, true) == Return::kStop,
                "late downstream change keeps forwarding through the original hook");
     }
     followerTradeOwnsContext.store(false);
     dialogueTradeInstalled = false;
-    dialogueMenuInput.store(nullptr);
+    originalMenuInput.store(nullptr);
     dialogueContinuation = nullptr;
 }
 
 void testControllerFocusDispatch() {
     const auto oldImage = image;
-    auto* memory = static_cast<unsigned char*>(VirtualAlloc(nullptr, inputBatchDispatch + 4096,
-        MEM_RESERVE, PAGE_NOACCESS));
-    expect(memory != nullptr, "reserve address space for the stock and foreign input routines");
+    constexpr std::uintptr_t sharedCall = 0xc51a61;
+    constexpr auto imageSize = menuInputSlot + 4096;
+    auto* memory = static_cast<unsigned char*>(VirtualAlloc(nullptr, imageSize,
+        MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    expect(memory != nullptr, "allocate the native listener and poll fixtures");
     image = reinterpret_cast<std::uintptr_t>(memory);
-    constexpr auto existingOverlay = inputBatchDispatch + 0x100;
+    const auto writeRanges = [memory](std::span<const Range> ranges) {
+        for (const auto& range : ranges)
+            std::memcpy(memory + range.rva, range.bytes.data(), range.bytes.size());
+    };
+    writeRanges(stickOwnershipRanges);
+    writeRanges(controllerFocusRanges);
+    std::memcpy(memory + menuInputNative, traceCode8d3bf0, sizeof(traceCode8d3bf0));
+    constexpr InputWord foreignDispatch{0xe8, 0x56, 0x34, 0x12, 0, 0x48, 0x8b, 0x0d};
+    // The first five bytes are another mod's CALL. The last three are stock.
+    std::memcpy(memory + sharedCall, foreignDispatch.data(), foreignDispatch.size());
+    auto& listener = *reinterpret_cast<MenuInput*>(memory + menuInputSlot);
+    listener = &fakeMenuListener;
+
+    auto& trampoline = SKSE::GetTrampoline();
+    auto* relays = memory + 0x1000;
+    trampoline.set_trampoline(relays, 512);
+    expect(installControllerPriority(true), "publish against stock ranges and forward an existing menu listener");
+    expect(std::memcmp(memory + sharedCall, foreignDispatch.data(), foreignDispatch.size()) == 0,
+           "the shared dispatch call and its foreign target bytes remain intact");
+    expect(std::memcmp(memory + 0xc52bc0, traceCodec52bc0, sizeof(traceCodec52bc0)) == 0,
+           "the native dispatcher code remains intact");
+
     const std::pair<std::uintptr_t, std::uintptr_t> stubs[]{
-        {inputBatchDispatch, reinterpret_cast<std::uintptr_t>(&fakeInputFanout)},
-        {existingOverlay, reinterpret_cast<std::uintptr_t>(&fakeExistingInputHook)},
         {menuInputNative, reinterpret_cast<std::uintptr_t>(&fakeStockMenuInput)},
         {playerInputAdmission, reinterpret_cast<std::uintptr_t>(&fakeInputAdmission)},
         {playerInputDispatch, reinterpret_cast<std::uintptr_t>(&fakeFocusedGameplay)},
@@ -308,39 +311,25 @@ void testControllerFocusDispatch() {
         {releaseHeldControls, reinterpret_cast<std::uintptr_t>(&fakeForceRelease)},
     };
     for (const auto& [rva, target] : stubs) {
-        const auto page = rva & ~std::uintptr_t{4095};
-        expect(VirtualAlloc(memory + page, 4096, MEM_COMMIT, PAGE_READWRITE) != nullptr,
-               "commit stock input stub page");
         constexpr unsigned char indirectJump[]{0xff, 0x25, 0, 0, 0, 0};
         std::memcpy(memory + rva, indirectJump, sizeof(indirectJump));
         std::memcpy(memory + rva + sizeof(indirectJump), &target, sizeof(target));
     }
-    for (const auto& [rva, target] : stubs) {
-        DWORD prior{};
-        expect(VirtualProtect(memory + (rva & ~std::uintptr_t{4095}), 4096, PAGE_EXECUTE_READ, &prior) != 0,
-               "protect executable stock input stub");
-        expect(FlushInstructionCache(GetCurrentProcess(), memory + rva, 14) != 0, "flush stock input stub");
-    }
-
-    const auto site = image + inputBatchWord;
-    const auto overlayCall = encodeFixtureBatchCall(site, image + existingOverlay);
-    expect(currentBatchDispatch(site, stockInputBatchWord, false) ==
-           reinterpret_cast<InputBatchDispatch>(image + inputBatchDispatch), "recognize stock input call");
-    expect(!currentBatchDispatch(site, overlayCall, false), "honor disabled foreign chaining");
-    const auto chained = currentBatchDispatch(site, overlayCall, true);
-    expect(chained == reinterpret_cast<InputBatchDispatch>(image + existingOverlay),
-           "accept the existing executable rel32 hook without a module version pin");
-    auto changedOpcode = overlayCall;
-    changedOpcode[1] = 0xe9;
-    expect(!currentBatchDispatch(site, changedOpcode, true), "reject a changed call opcode");
-    auto changedNeighbor = overlayCall;
-    changedNeighbor[7] ^= 1;
-    expect(!currentBatchDispatch(site, changedNeighbor, true), "reject changed native continuation");
-    expect(!currentBatchDispatch(site, encodeFixtureBatchCall(site, site + 6), true),
-           "reject a call targeting its own continuation");
-    expect(!currentBatchDispatch(site, encodeFixtureBatchCall(site, image + inputBatchDispatch - 4096), true),
-           "reject a non-executable target");
-    originalInputBatch.store(chained);
+    // The real queue-clear and menu-listener return addresses exercise the native caller checks.
+    constexpr unsigned char enter[]{0x48, 0x83, 0xec, 0x28};
+    constexpr unsigned char leave[]{0x48, 0x83, 0xc4, 0x28, 0xc3};
+    std::memcpy(memory + inputQueueClearReturn - 5 - sizeof(enter), enter, sizeof(enter));
+    std::memcpy(memory + inputQueueClearReturn, leave, sizeof(leave));
+    constexpr unsigned char callR9[]{0x41, 0xff, 0xd1};
+    std::memcpy(memory + inputListenerReturn - sizeof(callR9) - sizeof(enter), enter, sizeof(enter));
+    std::memcpy(memory + inputListenerReturn - sizeof(callR9), callR9, sizeof(callR9));
+    std::memcpy(memory + inputListenerReturn, leave, sizeof(leave));
+    expect(FlushInstructionCache(GetCurrentProcess(), memory, imageSize) != 0, "flush executable fixture");
+    const auto clear = reinterpret_cast<ClearInputQueue>(memory + inputQueueClearReturn - 5 - sizeof(enter));
+    using EngineMenuCall = RE::BSEventNotifyControl (*)(void*, InputEvent* const*,
+        RE::BSTEventSource<InputEvent*>*, MenuInput);
+    const auto dispatchMenu = reinterpret_cast<EngineMenuCall>(
+        memory + inputListenerReturn - sizeof(callR9) - sizeof(enter));
 
     ControllerEventFixture button;
     ControllerEventFixture axis;
@@ -351,11 +340,24 @@ void testControllerFocusDispatch() {
     fixtureControls = controls.data();
     active.store(true);
     controllerPriorityInstalled.store(true);
-    auto deliver = [&](ControllerEventFixture& payload, unsigned calls, const char* reason) {
-        fixtureEvent = payload.event();
+    std::array<unsigned char, 0x580> queue{};
+    const auto poll = [&] {
+        ++foreignBatches;
         SetLastError(810);
-        sendInputBatch(fixtureControls, &fixtureEvent);
-        expect(focusGameplayCalls == calls && GetLastError() == 812 && currentInputBatch == nullptr, reason);
+        if (menuFirst) dispatchMenu(nullptr, &fixtureEvent, nullptr, listener);
+        if (!skipPlayerListener && admitPlayerInput(fixtureControls) && fixtureEvent)
+            dispatchPlayerInput(fixtureControls, fixtureEvent);
+        if (!menuFirst) dispatchMenu(nullptr, &fixtureEvent, nullptr, listener);
+        queue.fill(0xa5);
+        clear(queue.data());
+        expect(!menuOwnedInputPoll && queue[4] == 0 && queue[0x577] == 0 &&
+               queue[0x57f] == 0 && queue[3] == 0xa5 && queue[0x56f] == 0xa5,
+               "native queue reset retires input ownership and preserves stock write boundaries");
+    };
+    const auto deliver = [&](ControllerEventFixture& payload, unsigned calls, const char* reason) {
+        fixtureEvent = payload.event();
+        poll();
+        expect(focusGameplayCalls == calls, reason);
     };
     unsigned calls{};
     for (bool first : {true, false}) {
@@ -398,8 +400,7 @@ void testControllerFocusDispatch() {
     controllerFocus.store(updateMenuFocus(controllerFocus.load(), false));
     controllerFocus.store(updateMenuFocus(controllerFocus.load(), true));
     fixtureEvent = nullptr;
-    SetLastError(810);
-    sendInputBatch(fixtureControls, &fixtureEvent);
+    poll();
     expect(focusMarks == 5 && focusReleases == 5 && focusGameplayCalls == calls,
            "held cleanup runs when the newly focused menu has no new input events");
     expect(foreignBatches == focusMenuCalls && foreignBatches == 15,
@@ -417,9 +418,23 @@ void testControllerFocusDispatch() {
     expect(focusReleases == 5, "closed menu cannot force-release controls during walking");
     controllerFocus.store(updateMenuFocus(controllerFocus.load(), true));
 
+    // A listener can stop delivery before gameplay. The next poll must still
+    // accept a new press using the exact same native event storage.
+    menuFirst = closeDuringDelivery = skipPlayerListener = true;
+    deliver(button, calls, "no gameplay listener on the closing poll");
+    skipPlayerListener = closeDuringDelivery = false;
+    button.held = 0;
+    deliver(button, ++calls, "fresh world press on reused event storage reaches gameplay");
+    for (int i = 0; i < 120; ++i)
+        deliver(axis, ++calls, "continuous unclaimed walking goes straight through");
+    expect(focusReleases == 5, "world-only walking issues zero forced releases");
+
+    controllerFocus.store(updateMenuFocus(controllerFocus.load(), true));
     testDialogueTradeHandoff(button);
     controllerPriorityInstalled.store(false);
-    originalInputBatch.store(nullptr);
+    originalMenuInput.store(nullptr);
+    originalInputQueueClear.store(nullptr);
+    trampoline.set_trampoline(nullptr, 0);
     controllerFocus.store(0);
     releasedFocusGeneration = 0;
     controllerResume = {};

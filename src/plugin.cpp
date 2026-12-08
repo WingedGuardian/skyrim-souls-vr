@@ -161,7 +161,7 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Load(const SKSE::LoadInterface*
         const auto object=api->QueryInterface<SKSE::ObjectInterface>(SKSE::LoadInterface::kObject);
         const auto* objects=reinterpret_cast<const SKSE::Impl::SKSEObjectInterface*>(object);
         if(objects && (!objects->GetDelayFunctorManager || !objects->GetObjectRegistry || !objects->GetPersistentObjectStorage))return refuse(Why::interfacePointer);
-        SKSE::Init(api,{.log=false,.trampoline=observeNormalPhase || menus.any(),.trampolineSize=menus.menuControllerPriority ? 160u : 128u});
+        SKSE::Init(api,{.log=false,.trampoline=observeNormalPhase || menus.any(),.trampolineSize=menus.menuControllerPriority ? 192u : 128u});
         if(SKSE::GetMessagingInterface()!=messaging)return refuse(Why::messaging);
         soulsInventory::native::configure(observeNormalPhase);
         soulsInventory::native::configureInventory(inventoryUnpause);

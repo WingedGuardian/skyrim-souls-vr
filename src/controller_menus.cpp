@@ -954,30 +954,19 @@ void observePlayerStick(RE::PlayerInputHandler* handler, RE::ThumbstickEvent* ev
 }
 
 using InputEvent = RE::InputEvent;
-using InputBatchDispatch = void (*)(void*, InputEvent* const*);
-std::atomic<InputBatchDispatch> originalInputBatch{};
 using PlayerInputDispatch = void (*)(void*, InputEvent*);
+using ClearInputQueue = void (*)(void*);
+std::atomic<ClearInputQueue> originalInputQueueClear{};
 
-struct InputBatch;
-constinit thread_local const InputBatch* currentInputBatch{};
 constinit thread_local ControllerResume controllerResume{};
 constinit thread_local std::uint64_t releasedFocusGeneration{};
+constinit thread_local bool menuOwnedInputPoll{};
 
-struct InputBatch {
-    std::uint64_t focusAtEntry;
-    const InputBatch* previous;
-
-    explicit InputBatch(std::uint64_t focus) noexcept : focusAtEntry(focus), previous(currentInputBatch) {
-        currentInputBatch = this;
-    }
-    ~InputBatch() { currentInputBatch = previous; }
-
-    bool owns(std::uint64_t focus) const noexcept {
-        for (auto* batch = this; batch; batch = batch->previous)
-            if (menuOwnsBatch(batch->focusAtEntry, focus)) return true;
-        return false;
-    }
-};
+void clearControllerInputQueue(void* queue) {
+    if (reinterpret_cast<std::uintptr_t>(_ReturnAddress()) == image + inputQueueClearReturn)
+        menuOwnedInputPoll = false;
+    originalInputQueueClear.load(std::memory_order_acquire)(queue);
+}
 
 bool controllerDevice(unsigned device) noexcept {
     return device >= ControllerResume::firstDevice && device <= ControllerResume::lastDevice;
@@ -1023,7 +1012,7 @@ bool priorityActive() noexcept {
 }
 
 using MenuInput = RE::BSEventNotifyControl (*)(void*, InputEvent* const*, RE::BSTEventSource<InputEvent*>*);
-std::atomic<MenuInput> dialogueMenuInput{};
+std::atomic<MenuInput> originalMenuInput{};
 const MenuInput* dialogueContinuation{};
 constexpr std::uintptr_t menuInputSlot = 0x173c550;
 constexpr std::uintptr_t menuInputNative = 0x8d3bf0;
@@ -1036,28 +1025,21 @@ bool controllerOnlyBatch(const InputEvent* event) noexcept {
     return !event;
 }
 
-RE::BSEventNotifyControl routeFollowerMenuInput(void* controls, InputEvent* const* events,
-                                                RE::BSTEventSource<InputEvent*>* source) {
-    const auto original = dialogueMenuInput.load(std::memory_order_acquire);
-    const auto stock = reinterpret_cast<MenuInput>(image + menuInputNative);
-    if (priorityActive() && dialogueTradeInstalled && currentInputBatch && hasMenuFocus(controllerFocus.load(std::memory_order_acquire)) &&
-        followerTradeOwnsContext.load(std::memory_order_acquire) && *dialogueContinuation == stock &&
-        events && controllerOnlyBatch(*events)) {
-        return stock(controls, events, source);
-    }
-    return original(controls, events, source);
+bool followerRouteApplies(InputEvent* const* events, std::uint64_t focus) noexcept {
+    if (!dialogueTradeInstalled || !hasMenuFocus(focus) ||
+        !followerTradeOwnsContext.load(std::memory_order_acquire)) return false;
+    return *dialogueContinuation == reinterpret_cast<MenuInput>(image + menuInputNative) &&
+           events && controllerOnlyBatch(*events);
 }
 
-bool installDialogueTradeRouting() noexcept {
+bool qualifyDialogueTradeRouting(MenuInput observed) noexcept {
     const auto module = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(L"DialogueMovementEnabler.dll"));
     if (!module || !rangeMatches(image + menuInputNative, traceCode8d3bf0, sizeof(traceCode8d3bf0))) return false;
-    // Qualified VR build of DME v2.3.0. Its entire relocation-free wrapper
-    // only rewrites input before forwarding to its saved MenuControls sink.
+    // The qualified wrapper only rewrites input before calling its saved MenuControls listener.
     const auto entry = reinterpret_cast<MenuInput>(module + 0x23230);
+    if (observed != entry) return false;
     const auto* continuation = reinterpret_cast<const MenuInput*>(module + 0xd8330);
     const auto stock = reinterpret_cast<MenuInput>(image + menuInputNative);
-    auto& slot = *reinterpret_cast<MenuInput*>(image + menuInputSlot);
-    if (std::atomic_ref<MenuInput>(slot).load() != entry) return false;
     std::array<unsigned char, 0x1dc9> code{};
     MenuInput saved{};
     if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(entry), code.data(), code.size(), nullptr) ||
@@ -1067,8 +1049,7 @@ bool installDialogueTradeRouting() noexcept {
     for (const auto byte : code) fingerprint = (fingerprint ^ byte) * 1099511628211ull;
     if (fingerprint != 0xcd8ead70f32bf20dull) return false;
     dialogueContinuation = continuation;
-    dialogueMenuInput.store(entry, std::memory_order_release);
-    return exchangePointer(slot, entry, &routeFollowerMenuInput);
+    return true;
 }
 
 struct FollowerInputSample {
@@ -1127,54 +1108,68 @@ void recordFollowerInput(const FollowerInputSamples& samples, const InputEvent* 
     }
 }
 
-void sendInputBatch(void* source, InputEvent* const* events) {
-    const auto original = originalInputBatch.load(std::memory_order_acquire);
-    if (!priorityActive()) return original(source, events);
-    const auto incoming = GetLastError();
-    const InputBatch batch(controllerFocus.load(std::memory_order_acquire));
+RE::BSEventNotifyControl deliverMenuInput(void* controls, InputEvent* const* events,
+                                          RE::BSTEventSource<InputEvent*>* source, bool nativePoll) {
+    const auto original = originalMenuInput.load(std::memory_order_acquire);
+    if (!nativePoll || !priorityActive()) return original(controls, events, source);
+    const auto entryFocus = controllerFocus.load(std::memory_order_acquire);
     const auto followerState = followerInputDiagnostics ? followerInputState.load(std::memory_order_acquire)
                                                         : FollowerInputState::closed;
-    const auto samples = events && followerState != FollowerInputState::closed
-        ? sampleFollowerInput(*events, followerState, GetTickCount64()) : FollowerInputSamples{};
-    SetLastError(incoming);
-    original(source, events);
-    const auto outgoing = GetLastError();
-    const auto focus = controllerFocus.load(std::memory_order_acquire);
-    if (events && followerState != FollowerInputState::closed)
-        recordFollowerInput(samples, *events, followerState, batch.owns(focus));
-    if (events && batch.owns(focus)) {
-        // The stock poller clears its queue only after this call. Record held inputs
-        // even on a batch for which stock PlayerControls was already paused.
-        for (const auto* event = *events; event; event = event->next) {
-            if (event->GetEventType() == RE::INPUT_EVENT_TYPE::kButton ||
-                event->GetEventType() == RE::INPUT_EVENT_TYPE::kThumbstick ||
-                event->GetEventType() == RE::INPUT_EVENT_TYPE::kDeviceConnect)
-                controllerInputAllowed(controllerResume, *event, true);
-        }
+    // The listener can close the menu before PlayerControls runs. Keep ownership
+    // through the stock poll's queue reset, including when another listener stops delivery.
+    menuOwnedInputPoll |= hasMenuFocus(entryFocus);
+    FollowerInputSamples samples{};
+    if (events && followerState != FollowerInputState::closed) {
+        const auto incoming = GetLastError();
+        samples = sampleFollowerInput(*events, followerState, GetTickCount64());
+        SetLastError(incoming);
     }
-    SetLastError(outgoing);
+    const auto route = followerRouteApplies(events, entryFocus)
+        ? reinterpret_cast<MenuInput>(image + menuInputNative) : original;
+    const auto result = route(controls, events, source);
+    menuOwnedInputPoll |= menuOwnsBatch(entryFocus, controllerFocus.load(std::memory_order_acquire));
+    if (events && followerState != FollowerInputState::closed) {
+        const auto outgoing = GetLastError();
+        recordFollowerInput(samples, *events, followerState, menuOwnedInputPoll);
+        SetLastError(outgoing);
+    }
+    if (events && menuOwnedInputPoll) {
+        // Even when stock PlayerControls declines input, remember what the menu held.
+        unsigned remaining = 64;
+        for (const auto* event = *events; event && remaining--; event = event->next)
+            controllerInputAllowed(controllerResume, *event, true);
+    }
+    return result;
+}
+
+RE::BSEventNotifyControl menuControllerInput(void* controls, InputEvent* const* events,
+                                             RE::BSTEventSource<InputEvent*>* source) {
+    return deliverMenuInput(controls, events, source,
+        reinterpret_cast<std::uintptr_t>(_ReturnAddress()) == image + inputListenerReturn);
 }
 
 void releaseControlsForFocus(void* controls, std::uint64_t focus) {
     const auto generation = focusGeneration(focus);
     if (generation == releasedFocusGeneration ||
-        !(currentInputBatch ? currentInputBatch->owns(focus) : hasMenuFocus(focus)) ||
+        !menuOwnedInputPoll ||
         traceRead<unsigned char>(controls, 0xa0)) return;
     releasedFocusGeneration = generation;
     // Use Skyrim's held-state mark and ForceRelease from its PlayerControls
     // input phase. No UI pause or synthetic menu event is needed.
     using ReleaseControls = void (*)(void*);
+    const auto incoming = GetLastError();
     reinterpret_cast<ReleaseControls>(image + markHeldControls)(controls);
     reinterpret_cast<ReleaseControls>(image + releaseHeldControls)(controls);
+    SetLastError(incoming);
 }
 
 bool admitPlayerInput(void* controls) {
     using Admission = bool (*)(void*);
     if (priorityActive()) {
-        const auto incoming = GetLastError();
         // Admission is reached even when this input batch contains no events.
-        releaseControlsForFocus(controls, controllerFocus.load(std::memory_order_acquire));
-        SetLastError(incoming);
+        const auto focus = controllerFocus.load(std::memory_order_acquire);
+        menuOwnedInputPoll |= hasMenuFocus(focus);
+        if (menuOwnedInputPoll) releaseControlsForFocus(controls, focus);
     }
     return reinterpret_cast<Admission>(image + playerInputAdmission)(controls);
 }
@@ -1182,14 +1177,10 @@ bool admitPlayerInput(void* controls) {
 void dispatchPlayerInput(void* controls, InputEvent* event) {
     const auto original = reinterpret_cast<PlayerInputDispatch>(image + playerInputDispatch);
     if (!priorityActive() || !event) return original(controls, event);
-    const auto incoming = GetLastError();
-    // Focus may have changed since stock processed the first event.
-    releaseControlsForFocus(controls, controllerFocus.load(std::memory_order_acquire));
     const auto focus = controllerFocus.load(std::memory_order_acquire);
-    const bool focused = currentInputBatch ? currentInputBatch->owns(focus) : hasMenuFocus(focus);
-    const bool forward = controllerInputAllowed(controllerResume, *event, focused);
-    SetLastError(incoming);
-    if (forward) original(controls, event);
+    menuOwnedInputPoll |= hasMenuFocus(focus);
+    if (menuOwnedInputPoll) releaseControlsForFocus(controls, focus);
+    if (controllerInputAllowed(controllerResume, *event, menuOwnedInputPoll)) original(controls, event);
 }
 
 bool matchesTraceRanges(std::span<const Range> ranges, const char* refusal = nullptr) noexcept {
@@ -1279,20 +1270,6 @@ bool matchesBookPresentation(bool chainForeign) noexcept {
     return true;
 }
 
-InputBatchDispatch currentBatchDispatch(std::uintptr_t site, const InputWord& word, bool chainForeign) noexcept {
-    // Preserve CALL's instruction form and its neighbors. Only its already
-    // installed rel32 target can differ. The native caller owns the ABI.
-    if (word[0] != stockInputBatchWord[0] || word[1] != 0xe8 ||
-        word[6] != stockInputBatchWord[6] || word[7] != stockInputBatchWord[7]) return nullptr;
-    std::int32_t displacement{};
-    std::memcpy(&displacement, word.data() + 2, sizeof(displacement));
-    const auto destination = site + 6 + displacement;
-    const bool returnsToPoller = destination >= site - 0x80 && destination < site + 0x4f;
-    if (destination != image + inputBatchDispatch &&
-        (!chainForeign || returnsToPoller || !executableInputDestination(destination))) return nullptr;
-    return reinterpret_cast<InputBatchDispatch>(destination);
-}
-
 bool checkControllerRanges(std::span<const Range> ranges, const char* name) noexcept {
     for (const auto& range : ranges) {
         if (rangeMatches(image + range.rva, range.bytes.data(), range.bytes.size())) continue;
@@ -1330,61 +1307,73 @@ bool prepareInputCall(InputWord& word, std::uintptr_t site, std::size_t callOffs
 
 bool installControllerPriority(bool chainForeign) noexcept {
     if (!checkControllerRanges(stickOwnershipRanges, "menu ownership") ||
-        !checkControllerRanges(controllerFocusRanges, "input dispatch")) return false;
+        !checkControllerRanges(controllerFocusRanges, "input listeners") ||
+        !rangeMatches(image + menuInputNative, traceCode8d3bf0, sizeof(traceCode8d3bf0))) return false;
+    auto& menuSlot = *reinterpret_cast<MenuInput*>(image + menuInputSlot);
+    const auto previousMenu = std::atomic_ref<MenuInput>(menuSlot).load();
+    const auto stockMenu = reinterpret_cast<MenuInput>(image + menuInputNative);
+    if (previousMenu != stockMenu && (!chainForeign ||
+            !executableInputDestination(reinterpret_cast<std::uintptr_t>(previousMenu)))) {
+        record("Controller priority refused: unrecognized MenuControls listener\n");
+        return false;
+    }
     try {
-        const auto batchSite = image + inputBatchWord;
+        const auto queueSite = image + inputQueueClear;
         const auto admissionSite = image + playerAdmissionWord;
         const auto playerSite = image + playerInputWord;
-        InputWord observedBatch{};
-        std::memcpy(observedBatch.data(), reinterpret_cast<const void*>(batchSite), observedBatch.size());
-        const auto previousBatch = currentBatchDispatch(batchSite, observedBatch, chainForeign);
-        if (!previousBatch) {
-            record("Controller priority refused: native batch call is unrecognized or chaining is disabled\n");
-            return false;
-        }
-        auto batch = observedBatch;
+        auto& trampoline = SKSE::GetTrampoline();
+        using ClearRelay = std::array<unsigned char, stockInputQueuePrefix.size() + 14>;
+        if (trampoline.free_size() < sizeof(ClearRelay)) return false;
+        auto* originalClear = trampoline.allocate<ClearRelay>();
+        // These complete stock instructions touch only RAX and the queue. The
+        // leaf continuation keeps the original arguments and return address.
+        std::copy(stockInputQueuePrefix.begin(), stockInputQueuePrefix.end(), originalClear->begin());
+        constexpr unsigned char jump[]{0xff, 0x25, 0, 0, 0, 0};
+        const auto continuation = queueSite + stockInputQueuePrefix.size();
+        std::memcpy(originalClear->data() + stockInputQueuePrefix.size(), jump, sizeof(jump));
+        std::memcpy(originalClear->data() + stockInputQueuePrefix.size() + sizeof(jump),
+                    &continuation, sizeof(continuation));
+        if (!FlushInstructionCache(GetCurrentProcess(), originalClear, sizeof(ClearRelay))) return false;
+
+        InputWord stockQueue{};
+        std::copy_n(stockInputQueuePrefix.begin(), stockQueue.size(), stockQueue.begin());
+        auto queue = stockQueue;
         auto admission = stockPlayerAdmissionWord;
         auto player = stockPlayerInputWord;
-        // The gameplay pair of MOVs is relocated into the relay. After CALL,
-        // skip the four remaining bytes of the old dispatch to native +0x0B.
+        // Relocate the two MOVs and skip the old operand to native +0x0b.
         player[5] = 0xeb;
         player[6] = 4;
         constexpr std::array<unsigned char, 6> playerArguments{0x48, 0x8b, 0xd3, 0x48, 0x8b, 0xcf};
         constexpr std::array<unsigned char, 0> unchangedArguments{};
-        if (!prepareInputCall(batch, batchSite, 1, unchangedArguments, &sendInputBatch) ||
+        if (!prepareInputCall(queue, queueSite, 0, unchangedArguments, &clearControllerInputQueue) ||
             !prepareInputCall(admission, admissionSite, 0, unchangedArguments, &admitPlayerInput) ||
-            !prepareInputCall(player, playerSite, 0, playerArguments, &dispatchPlayerInput)) {
-            record("Controller priority refused: could not prepare input dispatch relays\n");
-            return false;
-        }
-        originalInputBatch.store(previousBatch, std::memory_order_release);
+            !prepareInputCall(player, playerSite, 0, playerArguments, &dispatchPlayerInput)) return false;
+        queue[0] = 0xe9; // Tail into the wrapper with the poll's original return address.
+        originalInputQueueClear.store(reinterpret_cast<ClearInputQueue>(originalClear), std::memory_order_release);
+        originalMenuInput.store(previousMenu, std::memory_order_release);
         struct Patch {
             std::uintptr_t site;
             std::uint64_t stock, replacement;
         };
         const Patch patches[]{
-            {batchSite, std::bit_cast<std::uint64_t>(observedBatch), std::bit_cast<std::uint64_t>(batch)},
+            {queueSite, std::bit_cast<std::uint64_t>(stockQueue), std::bit_cast<std::uint64_t>(queue)},
             {admissionSite, std::bit_cast<std::uint64_t>(stockPlayerAdmissionWord), std::bit_cast<std::uint64_t>(admission)},
             {playerSite, std::bit_cast<std::uint64_t>(stockPlayerInputWord), std::bit_cast<std::uint64_t>(player)}
         };
-        for (std::size_t i = 0; i < std::size(patches); ++i) {
-            const auto& patch = patches[i];
-            if (exchangeCloseCall(reinterpret_cast<void*>(patch.site), patch.stock, patch.replacement)) continue;
-            char line[128]{};
-            std::snprintf(line, sizeof(line), "Controller priority refused: could not publish RVA 0x%llx\n",
-                          static_cast<unsigned long long>(patch.site - image));
-            record(line);
-            // A partial publication is transparent until all sites are armed.
-            while (i) {
-                const auto& applied = patches[--i];
-                exchangeCloseCall(reinterpret_cast<void*>(applied.site), applied.replacement, applied.stock);
-            }
-            return false;
+        std::size_t applied{};
+        for (; applied < std::size(patches); ++applied) {
+            const auto& patch = patches[applied];
+            if (!exchangeCloseCall(reinterpret_cast<void*>(patch.site), patch.stock, patch.replacement)) break;
         }
-        record(previousBatch == reinterpret_cast<InputBatchDispatch>(image + inputBatchDispatch)
-                   ? "Controller priority bound the stock input batch dispatcher\n"
-                   : "Controller priority preserved the existing input batch call chain\n");
-        return true;
+        if (applied == std::size(patches) && exchangePointer(menuSlot, previousMenu, &menuControllerInput)) {
+            record("Controller priority installed at native listeners and queue reset\n");
+            return true;
+        }
+        while (applied) {
+            const auto& patch = patches[--applied];
+            exchangeCloseCall(reinterpret_cast<void*>(patch.site), patch.replacement, patch.stock);
+        }
+        record("Controller priority refused: input listener publication failed\n");
     } catch (...) {
         record("Controller priority refused: input relay preparation threw\n");
     }
@@ -2126,7 +2115,7 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
     const bool priority = wantsPriority && installControllerPriority(chainForeign);
     if (priority && settings.followerGear) {
         followerContextVerified = matchesTraceRanges(followerContextRanges);
-        dialogueTradeInstalled = chainForeign && followerContextVerified && installDialogueTradeRouting();
+        dialogueTradeInstalled = chainForeign && followerContextVerified && qualifyDialogueTradeRouting(originalMenuInput.load(std::memory_order_acquire));
         followerRoutingEnabled = dialogueTradeInstalled || followerInputDiagnostics;
         if (followerInputDiagnostics)
             record(followerContextVerified ? "Follower input and context observation enabled\n"
