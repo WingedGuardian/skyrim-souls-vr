@@ -113,7 +113,7 @@ def main():
                     help='vcpkg "installed" dir, or a "packages" dir with <pkg>_x64-windows-static-md folders')
     ap.add_argument('--vs-version', help='vswhere version range, e.g. "[17.0,18.0)" for Visual Studio 2022')
     ap.add_argument('--toolset', help='MSVC toolset for vcvars, e.g. 14.44 (1.0 was built with 14.44.35207)')
-    ap.add_argument('--release', action='store_true', help='build 2.1.0 with only supported release menu options')
+    ap.add_argument('--release', action='store_true', help='build 2.2.0 with only supported release menu options')
     args = ap.parse_args()
     output = OUT
 
@@ -216,7 +216,7 @@ def main():
     ]
     cases = LOADER_CASES + priority_cases + follower_cases
     if args.release:
-        excluded = ('BookMenu', 'BookDeferredUnpause', 'LockpickingMenu', 'TrainingMenu',
+        excluded = ('BookDeferredUnpause', 'LockpickingMenu', 'TrainingMenu',
                     'JournalBrowseExperiment', 'JournalInputTrace', 'MenuDiagnostics')
         excluded_cases = {f'{case}-{name.lower()}' for case in ('only', 'invalid') for name in excluded}
         cases = [(name, ini, True, int(name.startswith('invalid-'))) if name in excluded_cases
@@ -225,7 +225,14 @@ def main():
         no_menus = '[General]\nControllerMenus=1\n'
         no_menus += ''.join(f'{key}=0\n' for key in MENU_KEYS if key not in excluded)
         no_menus += ''.join(f'{key}=1\n' for key in excluded)
-        cases += [('release-ini', public_ini, True, 1), ('release-nonshipping-keys-ignored', no_menus, True, 0)]
+        cases += [
+            ('release-ini', public_ini, True, 1),
+            ('release-nonshipping-keys-ignored', no_menus, True, 0),
+            ('release-journal-on', journal_only + 'JournalMenu=1\n', True, 1),
+            ('release-journal-off', journal_only + 'JournalMenu=0\n', True, 0),
+            ('release-journal-invalid', journal_only + 'JournalMenu=yes\n', False, 0),
+            ('release-book-and-journal-master-off', public_ini.replace('ControllerMenus=1', 'ControllerMenus=0'), True, 0),
+        ]
     else:
         cases += dev_cases + book_cases + [('dev-all-menus', dev_profile, True, 1)]
     for label, text, loads, pools in cases:
@@ -234,13 +241,13 @@ def main():
                                 'valid-config' if loads else 'bad-config', dll))
         if not result['info_valid'] or bool(result['load']) != loads or result['pools'] != pools:
             raise SystemExit(f'loader case {label}: expected load={loads} pools={pools}, got {result}')
-        if args.release and label in ('product', 'release-ini') and result['pool_bytes'] != 160:
+        if args.release and label in ('product', 'release-ini') and result['pool_bytes'] != 192:
             raise SystemExit(f'loader case {label}: controller priority did not reserve its trampoline')
         loader[label] = 'pass'
     ini.unlink()
 
     report = {'dll': dll.name, 'dll_sha256': sha256(dll), 'msvc': env['VCToolsVersion'],
-              'profile': 'release-2.1.0' if args.release else 'development',
+              'profile': 'release-2.2.0' if args.release else 'development',
               'windows_sdk': env.get('WindowsSDKVersion', '').strip('\\'), 'tests': tests, 'loader_cases': loader,
               'commonlib_lib_sha256': sha256(args.commonlib_lib)}
     (output / 'build-report.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')

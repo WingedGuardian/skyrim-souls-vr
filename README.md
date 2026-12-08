@@ -1,6 +1,6 @@
 # Skyrim Souls VR
 
-Skyrim Souls VR is an SKSE plugin for **Skyrim VR 1.4.15**. Version 2.1 gives focused
+Skyrim Souls VR is an SKSE plugin for **Skyrim VR 1.4.15**. Version 2.2 gives focused
 menus priority over gameplay controller input and adds a switch for unpaused follower
 gear exchange. It retains independent pause switches for the item selector (TweenMenu),
 Inventory, Magic, Favorites, Containers, Barter, Gift, and Pickpocketing.
@@ -17,8 +17,10 @@ Merchant unpausing and pickpocket walk-away closing passed headset testing. Walk
 ordinary containers, merchants, and gifts still needs headset verification. The 2.1
 headset tests confirmed hard stick deflection no longer jumps or crouches in the menus
 tried and that ordinary follower trade accepts input with dialogue still open.
-The 2.1 release retains stock pause behavior for Books, Lockpicking, Training,
-Journal/settings/MCM, confirmation boxes, and tutorial popups.
+Version 2.2 includes unpaused Books and Journal browsing. A headset pass on the development
+build confirmed smooth walking after the shared controller fix and verified Journal tab changes
+and Book pause release in the runtime log. Lockpicking, Training, confirmation boxes, and
+tutorial popups retain their stock pause behavior.
 
 ### SkyUI VR controller gate
 
@@ -61,6 +63,8 @@ ContainerMenu=1
 BarterMenu=1
 GiftMenu=1
 Pickpocket=1
+BookMenu=1
+JournalMenu=1
 ; Keep ordinary follower gear exchange unpaused (0 restores stock pause)
 FollowerGear=1
 ; Keep controller input in the focused menu
@@ -74,7 +78,8 @@ ChainForeignHandlers=1
 ```
 
 For an older INI, `MagicUnpause` is used when `MagicMenu` is absent. An enabled older INI defaults
-the new menus to unpaused. Set any of their switches to `0` for stock behavior. When both selector
+the 2.0 menu options to unpaused. When keeping an older INI, add `BookMenu=1` and
+`JournalMenu=1` to use the 2.2 additions. Set a menu switch to `0` for stock behavior. When both selector
 and Inventory are enabled, their handler installation remains paired. `ContainerMenu` covers ordinary
 looting and container theft. `Pickpocket` controls the separate pickpocket mode. `FollowerGear`
 currently identifies native NPC gear exchanges by the player's teammate flag. Quest scripts can
@@ -107,7 +112,7 @@ release defaults.
 
 ## Journal development diagnostics
 
-The same DLL supports the ordinary menu options and the Journal diagnostics. Both diagnostics default to off and require `ControllerMenus=1`. `JournalInputTrace=1` records up to 64 button events at each of Journal's native input admission and dispatch callbacks in the controller-menus log. The trace forwards the stock result and leaves menu flags alone. An event absent from the trace may have stopped upstream of Journal.
+The development build supports the ordinary menu options and the Journal diagnostics. The diagnostics default to off and require `ControllerMenus=1`. `JournalInputTrace=1` records up to 64 button events at each of Journal's native input admission and dispatch callbacks in the controller-menus log. The trace forwards the stock result and leaves menu flags alone. An event absent from the trace may have stopped upstream of Journal.
 
 `JournalBrowseExperiment=1` enables guarded unpausing and can run together with `JournalInputTrace=1`. Both modes accept the normal Windows desktop (`Default`) and toolkit private test desktops. The experiment requires an exact stock opening with no paused parent.
 
@@ -123,21 +128,19 @@ listeners. The stock input queue reset ends ownership of the closing input befor
 event storage. The shared dispatcher call stays in place, including a callback installed by another
 mod. With `ChainForeignHandlers=1`, the existing executable MenuControls listener is chained.
 The old `SuppressJumpAndCrouchInMenus` setting is accepted when `MenuControllerPriority` is omitted.
-Version 2.1 enables this option by default. The development build allows it to be
+The release enables this option by default. The development build allows it to be
 selected independently.
 
 The headset browse experiment confirmed visible world motion. Skyrim rejected
-mapped tab presses during its parallel jobs. The developer build buffers fresh
+mapped tab presses during its parallel jobs. Souls buffers fresh
 physical Tab Left and Tab Right presses and sends the native key-down and key-up
 to the same focused Journal movie after the stock UI queue drains. It verifies
 the native UI locks and Scaleform input route, and forwards the
 original UI command callback, including the recognized SKSEVR wrapper. Buffered
 presses expire after 250 ms or are cleared when Journal closes.
 
-Check both directions, selection, and ordinary closing. Settings, MCM, and
-save/load/quit remain unqualified. Include Journal unpausing in a release only
-after headset testing verifies tab switching. The distributed INI keeps Journal
-paused.
+Journal tab switching passed headset testing. Settings, MCM, and save/load/quit
+remain unqualified. Set `JournalMenu=0` for the original paused behavior.
 
 `MenuDiagnostics=1` enables bounded observation of Book and Lockpicking native Show and Update, signed Lockpicking stick input, and the native jump and crouch stick callbacks while Journal, Inventory, or a Container Menu is open. It also requires `ControllerMenus=1` and defaults off. A Book sample records the native startup state and whether a page texture exists. A Lockpicking sample records the current and expected initialization thread, initialization state, and native pick and lock angles. The traces can run with stock or experimental menu flags and forward the original input and message calls. A jump or crouch latch transition shows native handler state and should be compared with visible gameplay. Use the same DLL and controller settings in both comparisons.
 
@@ -148,7 +151,8 @@ milliseconds from the native paused insertion event to the first observed frame 
 texture. A close line records whether either milestone was seen. These timings measure readiness
 while the stock pause is held. Visual rendering and the native pause release are separate checks.
 
-The experimental `BookDeferredUnpause=1` option requires `BookMenu=1` and defaults off.
+The release uses deferred unpausing whenever `BookMenu=1`. In the development build,
+`BookDeferredUnpause=1` selects this same path.
 It keeps the book's native pause during opening. After a handled native Update, the
 pause is released only when the same stacked book has a page texture, completed page
 setup, and owns the sole pause. The verified main-thread movie callback can request
@@ -162,7 +166,7 @@ If the setup or runtime checks cannot complete, the book stays paused. Test appe
 page turns, close and reopen, and how long the initial pause feels both for placed
 books and books opened from Inventory.
 
-Lockpicking keeps the startup pause until the original menu completes setup on the
+The development Lockpicking option keeps the startup pause until the original menu completes setup on the
 game's main thread. If setup is still pending, the verified post-join frame can run
 one ordinary Update for the same paused opening under the native UI locks. With
 foreign chaining enabled, the checks preserve the Engine Fixes angle guard and
@@ -198,7 +202,7 @@ compatibility route armed. Verify transfer and closing while Dialogue is still o
 
    (Release, `ENABLE_SKYRIM_VR=ON`, SE/AE off, MultiThreadedDLL, Ninja.)
 
-2. Build and test the 2.1 release plugin. Omit `--release` for development testing:
+2. Build and test the 2.2 release plugin. Omit `--release` for development testing:
 
    ```
    python build.py --release --commonlib <CommonLibSSE-NG source> --commonlib-lib <build dir>/CommonLibSSE.lib

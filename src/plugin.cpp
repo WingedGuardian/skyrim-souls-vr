@@ -106,8 +106,10 @@ Why config(){
             !readSwitch("GiftMenu", true, menus.gift) ||
             !readSwitch("Pickpocket", true, menus.pickpocket) ||
             !readSwitch("FollowerGear", true, menus.followerGear) ||
-#ifndef SOULS_RELEASE_BUILD
             !readSwitch("BookMenu", false, menus.book) ||
+#ifdef SOULS_RELEASE_BUILD
+            !readSwitch("JournalMenu", false, menus.journalBrowseExperiment) ||
+#else
             !readSwitch("BookDeferredUnpause", false, menus.bookDeferredUnpause) ||
             !readSwitch("LockpickingMenu", false, menus.lockpicking) ||
             !readSwitch("TrainingMenu", false, menus.training) ||
@@ -129,6 +131,9 @@ Why config(){
         // Preserve the legacy contradiction check when no explicit MagicMenu replaces it.
         if (!enabled && legacyMagic && !ini.GetValue("General", "MagicMenu", nullptr))
             return Why::configValue;
+#ifdef SOULS_RELEASE_BUILD
+        menus.bookDeferredUnpause = menus.book;
+#endif
         if (!enabled) menus = {};
 #ifdef SOULS_EXPERIMENTAL_INVENTORY
         if(menus.any() && (inventoryUnpause || observeNormalPhase))return Why::configValue;
