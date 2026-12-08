@@ -405,6 +405,18 @@ void testControllerFocusDispatch() {
     expect(foreignBatches == focusMenuCalls && foreignBatches == 15,
            "existing input chain receives every batch including the focused close");
 
+    // A menu can come and go between polls. Its old generation must never
+    // force-release the player's controls on a later world-only batch.
+    controllerFocus.store(updateMenuFocus(controllerFocus.load(), false));
+    controllerFocus.store(updateMenuFocus(controllerFocus.load(), true));
+    controllerFocus.store(updateMenuFocus(controllerFocus.load(), false));
+    button.code += 1;
+    button.held = 0.25f;
+    deliver(button, ++calls, "unrelated held world button forwards after a menu");
+    deliver(axis, ++calls, "world movement forwards immediately on an unclaimed axis");
+    expect(focusReleases == 5, "closed menu cannot force-release controls during walking");
+    controllerFocus.store(updateMenuFocus(controllerFocus.load(), true));
+
     testDialogueTradeHandoff(button);
     controllerPriorityInstalled.store(false);
     originalInputBatch.store(nullptr);

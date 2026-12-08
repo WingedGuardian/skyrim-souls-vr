@@ -114,8 +114,8 @@ The same DLL supports the ordinary menu options and the Journal diagnostics. Bot
 `MenuControllerPriority=1` enables the experimental controller focus handoff. The focused
 interactive menu owns controller events for the entire native input batch, including the
 event that closes it. Keyboard and mouse events continue along their original routing.
-HUD overlays without menu context leave gameplay input alone. Gameplay resumes on fresh
-button presses and after held sticks return to neutral. The game retains its existing pause
+Controller priority follows menus Souls unpaused and stock paused menus with an input context.
+After closing, only buttons and sticks observed held by the menu wait for release or recentering. The game retains its existing pause
 and scheduling behavior. The old `SuppressJumpAndCrouchInMenus` setting is accepted when
 `MenuControllerPriority` is omitted. With `ChainForeignHandlers=1`, controller priority
 preserves an existing executable input-dispatch callback at the verified native call.

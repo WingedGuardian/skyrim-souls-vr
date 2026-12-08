@@ -48,7 +48,8 @@ int main() {
     ControllerResume resume;
     check(resume.button(false, 3, 0x800001u, true, false), "pre-menu gameplay bindings are stock");
     check(resume.stick(false, 0, false), "pre-menu deflected axis reaches gameplay");
-    resume.enter(focusGeneration(acquired));
+    check(resume.stick(false, 0, false), "continuous world walking passes through");
+    check(!resume.stick(true, 0, false), "the menu owns a stick sampled during navigation");
     check(!resume.stick(false, 0, false), "pre-menu held axis remains blocked after close");
     check(resume.stick(false, 1, false), "unrelated axis can move independently after close");
     check(resume.stick(false, 0, true), "neutral rearms held axis");
@@ -57,10 +58,10 @@ int main() {
     check(!resume.button(false, 3, 0x800001u, true, false), "repeat from menu is blocked");
     check(!resume.button(false, 3, 0x800001u, false, false), "release from menu cannot trigger gameplay");
     check(resume.button(false, 3, 0x800001u, true, true), "fresh press after close reaches gameplay");
-    check(!resume.button(false, 4, 0x800001u, true, false), "other hand must rearm independently");
+    check(resume.button(false, 4, 0x800001u, true, false), "unrelated hand forwards even without a fresh-down event");
     check(resume.button(false, 3, 0x800001u, true, false), "a gameplay press can repeat");
     check(resume.button(false, 3, 0x800001u, false, false), "a gameplay press can release");
-    check(!resume.button(false, 3, 0x800001u, true, false), "released binding stays disarmed");
+    check(resume.button(false, 3, 0x800001u, true, false), "new world input is stock after the menu button releases");
     check(!resume.stick(true, 2, false), "post-close deflection can be captured by another menu");
     resume.disconnected(3);
     check(resume.stick(false, 2, false), "disconnect clears stale axes");

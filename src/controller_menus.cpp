@@ -822,7 +822,7 @@ public:
         const auto* ui = lockedUi(GetCurrentThreadId());
         if (ui && ui == registeredUi)
             controllerFocus.store(updateMenuFocus(controllerFocus.load(std::memory_order_relaxed),
-                                                 focusedMenu(*ui) != nullptr), std::memory_order_release);
+                                                 focusedMenu(*ui, true) != nullptr), std::memory_order_release);
     }
 
     std::atomic<unsigned> open{};
@@ -906,7 +906,7 @@ private:
     }
 
 public:
-    static const RE::IMenu* focusedMenu(const RE::UI& ui) noexcept {
+    static const RE::IMenu* focusedMenu(const RE::UI& ui, bool requireOwnedOrPaused = false) noexcept {
         // The verified stock insertion orders the stack by depth, with the
         // winning menu at the back. HUD-style overlays can leave context alone.
         for (auto index = ui.menuStack.size(); index;) {
@@ -917,7 +917,8 @@ public:
                     return target->openedIdentity == identity;
                 }))
                 return menu;
-            if (menu->UsesMenuContext()) return menu;
+            if (menu->UsesMenuContext() &&
+                (!requireOwnedOrPaused || menu->menuFlags.all(RE::IMenu::Flag::kPausesGame))) return menu;
         }
         return nullptr;
     }
@@ -988,6 +989,7 @@ bool controllerInputAllowed(ControllerResume& resume, const InputEvent& event, b
     if (!controllerDevice(device)) return true;
     switch (event.GetEventType()) {
     case Type::kButton: {
+        if (!focused && !resume.buttonCount) return true;
         // The VR button extends IDEvent with its wand field before the values.
         const auto button = traceRead<std::uint32_t>(&event, 0x20);
         const auto value = traceRead<float>(&event, 0x30);
@@ -1001,6 +1003,7 @@ bool controllerInputAllowed(ControllerResume& resume, const InputEvent& event, b
             id != RE::ThumbstickEvent::InputTypes::kRightThumbstick) return !focused;
         const auto axis = (device - ControllerResume::firstDevice) * 2 +
                           (id - RE::ThumbstickEvent::InputTypes::kLeftThumbstick);
+        if (!focused && !resume.heldAxes[axis]) return true;
         const bool neutral = std::abs(stick.xValue) < 0.15f && std::abs(stick.yValue) < 0.15f;
         return resume.stick(focused, axis, neutral);
     }
@@ -1140,11 +1143,11 @@ void sendInputBatch(void* source, InputEvent* const* events) {
     if (events && followerState != FollowerInputState::closed)
         recordFollowerInput(samples, *events, followerState, batch.owns(focus));
     if (events && batch.owns(focus)) {
-        // The stock poller clears its queue only after this call. Record axes
+        // The stock poller clears its queue only after this call. Record held inputs
         // even on a batch for which stock PlayerControls was already paused.
-        controllerResume.enter(focusGeneration(focus));
         for (const auto* event = *events; event; event = event->next) {
-            if (event->GetEventType() == RE::INPUT_EVENT_TYPE::kThumbstick ||
+            if (event->GetEventType() == RE::INPUT_EVENT_TYPE::kButton ||
+                event->GetEventType() == RE::INPUT_EVENT_TYPE::kThumbstick ||
                 event->GetEventType() == RE::INPUT_EVENT_TYPE::kDeviceConnect)
                 controllerInputAllowed(controllerResume, *event, true);
         }
@@ -1154,7 +1157,9 @@ void sendInputBatch(void* source, InputEvent* const* events) {
 
 void releaseControlsForFocus(void* controls, std::uint64_t focus) {
     const auto generation = focusGeneration(focus);
-    if (generation == releasedFocusGeneration || traceRead<unsigned char>(controls, 0xa0)) return;
+    if (generation == releasedFocusGeneration ||
+        !(currentInputBatch ? currentInputBatch->owns(focus) : hasMenuFocus(focus)) ||
+        traceRead<unsigned char>(controls, 0xa0)) return;
     releasedFocusGeneration = generation;
     // Use Skyrim's held-state mark and ForceRelease from its PlayerControls
     // input phase. No UI pause or synthetic menu event is needed.
@@ -1181,7 +1186,6 @@ void dispatchPlayerInput(void* controls, InputEvent* event) {
     // Focus may have changed since stock processed the first event.
     releaseControlsForFocus(controls, controllerFocus.load(std::memory_order_acquire));
     const auto focus = controllerFocus.load(std::memory_order_acquire);
-    controllerResume.enter(focusGeneration(focus));
     const bool focused = currentInputBatch ? currentInputBatch->owns(focus) : hasMenuFocus(focus);
     const bool forward = controllerInputAllowed(controllerResume, *event, focused);
     SetLastError(incoming);
