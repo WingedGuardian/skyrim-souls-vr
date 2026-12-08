@@ -61,24 +61,29 @@ jobs:
       - name: Build CommonLibSSE-NG (VR, Release)
         shell: bash
         run: |
-          python souls/tools/build_commonlib.py --commonlib deps/CommonLibSSE-NG --hde64 deps/minhook \
-            --vcpkg deps/vcpkg --out deps/commonlib-build
+          set -euo pipefail
+          # Ninja for CMake (the runner's MSVC environment does not provide one).
+          python -m pip install --quiet ninja
+          ninja --version
+          W="$(cygpath -m "$GITHUB_WORKSPACE")"
+          python souls/tools/build_commonlib.py --commonlib "$W/deps/CommonLibSSE-NG" --hde64 "$W/deps/minhook" \
+            --vcpkg "$W/deps/vcpkg" --out "$W/deps/commonlib-build"
 
       - name: Build the release plugin and run the offline tests
         shell: bash
         run: |
+          W="$(cygpath -m "$GITHUB_WORKSPACE")"
           cd souls
-          python build.py --release --commonlib ../deps/CommonLibSSE-NG \
-            --commonlib-lib ../deps/commonlib-build/CommonLibSSE.lib \
-            --vcpkg ../deps/vcpkg/packages --vs-version "[17.0,18.0)" --toolset 14.44
+          python build.py --release --commonlib "$W/deps/CommonLibSSE-NG" \
+            --commonlib-lib "$W/deps/commonlib-build/CommonLibSSE.lib" \
+            --vcpkg "$W/deps/vcpkg/packages" --vs-version "[17.0,18.0)" --toolset 14.44
 
       - name: Report
         if: always()
         shell: bash
         run: |
-          cd souls/build
-          sha256sum SkyrimSoulsVRInventory.dll 2>/dev/null || true
-          cat build-report.json 2>/dev/null || true
+          sha256sum souls/build/SkyrimSoulsVRInventory.dll 2>/dev/null || echo "no DLL built"
+          cat souls/build/build-report.json 2>/dev/null || true
 
       - name: Upload build report
         if: always()
