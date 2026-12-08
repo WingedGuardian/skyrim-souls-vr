@@ -1,6 +1,7 @@
 // Exercises the compiled publication/forwarding implementation with data-only fixture pages.
 #include "controller_menus.cpp"
 #include <cstdlib>
+#include <thread>
 
 namespace controllerMenus {
 unsigned tests{}, stockCalls{};
@@ -411,6 +412,9 @@ void testControllerFocusDispatch() {
     controllerFocus.store(updateMenuFocus(controllerFocus.load(), false));
     controllerFocus.store(updateMenuFocus(controllerFocus.load(), true));
     controllerFocus.store(updateMenuFocus(controllerFocus.load(), false));
+    button.value = 0;
+    deliver(button, calls, "release the button held during the preceding menu");
+    button.value = 1;
     button.code += 1;
     button.held = 0.25f;
     deliver(button, ++calls, "unrelated held world button forwards after a menu");
@@ -429,6 +433,45 @@ void testControllerFocusDispatch() {
         deliver(axis, ++calls, "continuous unclaimed walking goes straight through");
     expect(focusReleases == 5, "world-only walking issues zero forced releases");
 
+    // Skyrim can schedule one poll on a different worker from the preceding poll.
+    const auto workerPoll = [&] { std::thread(poll).join(); };
+    controllerFocus.store(updateMenuFocus(controllerFocus.load(), true));
+    axis.device = 6;
+    axis.code = RE::ThumbstickEvent::InputTypes::kLeftThumbstick;
+    axis.y = 1;
+    fixtureEvent = axis.event();
+    workerPoll();
+    workerPoll();
+    expect(focusGameplayCalls == calls && focusReleases == 6,
+           "two input workers share one native release for a menu opening");
+
+    fixtureEvent = button.event();
+    workerPoll();
+    controllerFocus.store(updateMenuFocus(controllerFocus.load(), false));
+    button.held = 1;
+    workerPoll();
+    expect(focusGameplayCalls == calls, "menu button repeat stays blocked on a different worker");
+    button.value = 0;
+    workerPoll();
+    expect(focusGameplayCalls == calls, "another worker consumes the menu button release");
+    button.value = 1;
+    button.held = 0;
+    workerPoll();
+    expect(focusGameplayCalls == ++calls, "a fresh button press reaches gameplay on any worker");
+
+    fixtureEvent = axis.event();
+    workerPoll();
+    expect(focusGameplayCalls == calls, "the menu-held stick stays blocked after changing workers");
+    axis.y = 0;
+    workerPoll();
+    expect(focusGameplayCalls == ++calls, "neutral received on one worker rearms the stick");
+    axis.y = 1;
+    workerPoll();
+    expect(focusGameplayCalls == ++calls, "another worker forwards that stick immediately after neutral");
+    deliver(axis, ++calls, "the original worker agrees and forwards the same deflection");
+    expect(focusReleases == 6 && !controllerResumePending.load(),
+           "after recentering no worker can release controls or suspend the walking stick");
+
     controllerFocus.store(updateMenuFocus(controllerFocus.load(), true));
     testDialogueTradeHandoff(button);
     controllerPriorityInstalled.store(false);
@@ -438,6 +481,7 @@ void testControllerFocusDispatch() {
     controllerFocus.store(0);
     releasedFocusGeneration = 0;
     controllerResume = {};
+    controllerResumePending.store(false);
     active.store(false);
     expect(VirtualFree(memory, 0, MEM_RELEASE) != 0, "release stock input fixtures");
     image = oldImage;

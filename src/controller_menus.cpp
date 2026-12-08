@@ -958,8 +958,12 @@ using PlayerInputDispatch = void (*)(void*, InputEvent*);
 using ClearInputQueue = void (*)(void*);
 std::atomic<ClearInputQueue> originalInputQueueClear{};
 
-constinit thread_local ControllerResume controllerResume{};
-constinit thread_local std::uint64_t releasedFocusGeneration{};
+// Native input polls can move between Skyrim job workers. The physical
+// controls survive a poll, while closing-input ownership belongs to that poll.
+SRWLOCK controllerResumeLock = SRWLOCK_INIT;
+ControllerResume controllerResume{};
+std::atomic<bool> controllerResumePending{};
+std::atomic<std::uint64_t> releasedFocusGeneration{};
 constinit thread_local bool menuOwnedInputPoll{};
 
 void clearControllerInputQueue(void* queue) {
@@ -972,10 +976,8 @@ bool controllerDevice(unsigned device) noexcept {
     return device >= ControllerResume::firstDevice && device <= ControllerResume::lastDevice;
 }
 
-bool controllerInputAllowed(ControllerResume& resume, const InputEvent& event, bool focused) noexcept {
+bool controllerInputAllowed(ControllerResume& resume, const InputEvent& event, unsigned device, bool focused) noexcept {
     using Type = RE::INPUT_EVENT_TYPE;
-    const auto device = static_cast<unsigned>(event.GetDevice());
-    if (!controllerDevice(device)) return true;
     switch (event.GetEventType()) {
     case Type::kButton: {
         if (!focused && !resume.buttonCount) return true;
@@ -1005,6 +1007,19 @@ bool controllerInputAllowed(ControllerResume& resume, const InputEvent& event, b
     default:
         return !focused;
     }
+}
+
+bool allowControllerInput(const InputEvent& event, bool focused) noexcept {
+    const auto device = static_cast<unsigned>(event.GetDevice());
+    if (!controllerDevice(device) || (!focused && !controllerResumePending.load(std::memory_order_acquire))) return true;
+
+    // Only state updates are synchronized. Skyrim and other plugins receive
+    // their callbacks outside this lock.
+    AcquireSRWLockExclusive(&controllerResumeLock);
+    const bool allowed = controllerInputAllowed(controllerResume, event, device, focused);
+    controllerResumePending.store(controllerResume.pending(), std::memory_order_release);
+    ReleaseSRWLockExclusive(&controllerResumeLock);
+    return allowed;
 }
 
 bool priorityActive() noexcept {
@@ -1137,7 +1152,7 @@ RE::BSEventNotifyControl deliverMenuInput(void* controls, InputEvent* const* eve
         // Even when stock PlayerControls declines input, remember what the menu held.
         unsigned remaining = 64;
         for (const auto* event = *events; event && remaining--; event = event->next)
-            controllerInputAllowed(controllerResume, *event, true);
+            allowControllerInput(*event, true);
     }
     return result;
 }
@@ -1150,10 +1165,13 @@ RE::BSEventNotifyControl menuControllerInput(void* controls, InputEvent* const* 
 
 void releaseControlsForFocus(void* controls, std::uint64_t focus) {
     const auto generation = focusGeneration(focus);
-    if (generation == releasedFocusGeneration ||
-        !menuOwnedInputPoll ||
-        traceRead<unsigned char>(controls, 0xa0)) return;
-    releasedFocusGeneration = generation;
+    if (!menuOwnedInputPoll || traceRead<unsigned char>(controls, 0xa0)) return;
+    // PlayerControls is invoked under the native input event source's lock.
+    // Claim the focus generation once across all workers before releasing.
+    auto released = releasedFocusGeneration.load(std::memory_order_relaxed);
+    do {
+        if (generation <= released) return;
+    } while (!releasedFocusGeneration.compare_exchange_weak(released, generation, std::memory_order_relaxed));
     // Use Skyrim's held-state mark and ForceRelease from its PlayerControls
     // input phase. No UI pause or synthetic menu event is needed.
     using ReleaseControls = void (*)(void*);
@@ -1180,7 +1198,7 @@ void dispatchPlayerInput(void* controls, InputEvent* event) {
     const auto focus = controllerFocus.load(std::memory_order_acquire);
     menuOwnedInputPoll |= hasMenuFocus(focus);
     if (menuOwnedInputPoll) releaseControlsForFocus(controls, focus);
-    if (controllerInputAllowed(controllerResume, *event, menuOwnedInputPoll)) original(controls, event);
+    if (allowControllerInput(*event, menuOwnedInputPoll)) original(controls, event);
 }
 
 bool matchesTraceRanges(std::span<const Range> ranges, const char* refusal = nullptr) noexcept {

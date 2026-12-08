@@ -115,8 +115,10 @@ The same DLL supports the ordinary menu options and the Journal diagnostics. Bot
 interactive menu owns controller events for the entire native input batch, including the
 event that closes it. Keyboard and mouse events continue along their original routing.
 Controller priority follows menus Souls unpaused and stock paused menus with an input context.
-After closing, only buttons and sticks observed held by the menu wait for release or recentering. The game retains its existing pause
-and scheduling behavior. Controller priority runs at the native MenuControls and PlayerControls
+After closing, only buttons and sticks observed held by the menu wait for release or recentering.
+Skyrim can poll input on different workers. They share the held controls, so recentering on one
+worker returns that stick to gameplay on every worker. Held gameplay controls are released once
+per focus acquisition. The game retains its existing pause and scheduling behavior. Controller priority runs at the native MenuControls and PlayerControls
 listeners. The stock input queue reset ends ownership of the closing input before Skyrim reuses
 event storage. The shared dispatcher call stays in place, including a callback installed by another
 mod. With `ChainForeignHandlers=1`, the existing executable MenuControls listener is chained.

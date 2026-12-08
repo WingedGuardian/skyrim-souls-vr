@@ -27,6 +27,10 @@ struct ControllerResume {
     std::array<std::uint64_t, 128> menuButtons{};
     std::size_t buttonCount{};
 
+    bool pending() const noexcept {
+        return buttonCount != 0 || std::any_of(heldAxes.begin(), heldAxes.end(), [](bool held) { return held; });
+    }
+
     bool button(bool focused, unsigned device, std::uint32_t code, bool pressed, bool fresh) noexcept {
         if (!focused && !buttonCount) return true;
         const auto key = (static_cast<std::uint64_t>(device) << 32) | code;
