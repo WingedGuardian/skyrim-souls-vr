@@ -29,10 +29,24 @@ int main() {
     check(bookCanRequestUpdate(false, true, 0, false, 2), "native Update can turn a loaded resource into a texture");
     check(!bookCanRequestUpdate(true, true, 0, true, 2), "only one additional Book Update per opening");
     constexpr auto lockFlags = 0x1c1u;
-    check(lockCanRequestUpdate(lockFlags, 1, false), "still-paused Lockpicking can request native setup");
-    check(!lockCanRequestUpdate(lockFlags, 1, true), "natural Lockpicking setup prevents another Update");
-    check(!lockCanRequestUpdate(lockFlags | freezeBits, 1, false), "unexpected freeze state blocks setup fallback");
-    check(!lockCanRequestUpdate(lockFlags, 2, false), "Lockpicking fallback waits while a parent owns pause");
+    LockSetup setup;
+    check(setup.afterJoin(lockFlags | freezeBits, 1, false) == LockSetupAction::wait,
+          "freeze state cannot advance lock placement");
+    check(setup.afterJoin(lockFlags, 2, false) == LockSetupAction::wait,
+          "a paused parent cannot spend the lock placement frame");
+    check(setup.afterJoin(lockFlags & ~onStackBit, 1, true) == LockSetupAction::wait,
+          "a cached lock cannot spend the placement frame");
+    check(setup.afterJoin(lockFlags, 1, false) == LockSetupAction::wait,
+          "first eligible join preserves the native placement frame");
+    check(setup.afterJoin(lockFlags, 2, true) == LockSetupAction::wait,
+          "an intervening parent pause still prevents release");
+    check(setup.afterJoin(lockFlags, 1, true) == LockSetupAction::useNativeSetup,
+          "native setup during the frame prevents a redundant Update");
+    setup = {};
+    check(setup.afterJoin(lockFlags, 1, true) == LockSetupAction::wait,
+          "a reopened lock waits even when the models are already loaded");
+    check(setup.afterJoin(lockFlags, 1, false) == LockSetupAction::requestUpdate,
+          "missing native setup after the placement frame requests the fallback");
     check(lockCanRelease(lockFlags, 1, true, true), "post-setup main-thread Lockpicking Update can release");
     check(!lockCanRelease(lockFlags, 1, false, true), "Lockpicking worker cannot release");
     check(!lockCanRelease(lockFlags, 1, true, false), "Lockpicking startup retains pause");
@@ -154,6 +168,45 @@ int main() {
         remove(transactionFlags);
         check(count == 0 && transactionFlags == 0xa489, "item menu restores its cached pause flag");
     }
+    TradeTrace trace;
+    TradeSample sample{};
+    check(!trace.observe(sample, 0), "closed trade has no samples");
+    check(!trace.sampleView(0), "closed trades cannot read the movie");
+    trace.begin(1);
+    check(trace.sampleView(0) && !trace.sampleView(199), "trade views are spaced by 200 ms");
+    for (unsigned i = 1; i < 100; ++i)
+        check(trace.sampleView(i * 200), "view samples have an independent budget");
+    check(!trace.sampleView(20000), "trade view sampling ends after 100 reads");
+    for (unsigned i = 0; i < 4; ++i)
+        check(trace.observe(sample, i), "initial movie updates remain comparable");
+    check(!trace.observe(sample, 4), "unchanged frames stay quiet");
+    sample.movieVisible = 1;
+    check(trace.observe(sample, 5), "dialogue reappearing after opening is recorded");
+    sample.tradeFocused = 0;
+    check(trace.observe(sample, 6), "losing focus alone is recorded");
+    sample.speaker = 9;
+    check(trace.observe(sample, 7), "speaker switch is recorded");
+    check(!trace.observe(sample, 1006) && trace.observe(sample, 1007), "long quiet trade gets a heartbeat");
+    for (unsigned i = 0; i < TradeTrace::budget; ++i) {
+        sample.inputSuppressed ^= 1;
+        trace.observe(sample, 1008 + i);
+    }
+    check(!trace.observe(sample, 5000), "repeated changes cannot exhaust the session log");
+    trace.begin(2);
+    check(trace.opening == 2 && trace.sampleView(5001), "a new trade can sample immediately");
+    check(trace.observe(sample, 5001), "a new trade gets a fresh sample budget");
+
+    struct Topics { bool menuOpen, shutMenu, closeInProgress; };
+    for (bool closing : {false, true}) {
+        const Topics topics{true, false, closing};
+        check(!tradeDialogueRefusal(topics, 42, true),
+              "a matching follower or merchant keeps dialogue suppressed during handoff");
+        check(tradeDialogueRefusal(topics, 42, false), "unrelated speaker keeps dialogue");
+        check(tradeDialogueRefusal(topics, 0, true), "empty handles cannot establish ownership");
+        check(tradeDialogueRefusal(Topics{false, false, closing}, 42, true), "closed topic stays closed");
+        check(tradeDialogueRefusal(Topics{true, true, closing}, 42, true), "dialogue shutdown takes precedence");
+    }
+
     for (unsigned switches = 0; switches < 8; ++switches) {
         MenuSettings settings{};
         settings.container = (switches & 1) != 0;
@@ -193,26 +246,38 @@ int main() {
     check(journalDiagnostics.any(), "an explicit browse experiment requests a menu change");
     for (const unsigned result : {0u, 2u}) {
         unsigned flags = journalStockFlags;
-        check(applyJournalProbe(flags, 1, result, true, true, true, 0, true) == Decision::changed,
-              "known initial Journal Show is admitted");
-        check(flags == (journalStockFlags & ~journalClearedFlags), "Journal changes only its two verified flags");
+        check(observeJournalShow(flags, 1, result, true, true, true, 0, true) == Decision::trackPaused,
+              "track Journal Show while the native pause is intact");
+        check(flags == journalStockFlags, "Journal starts paused before the actual tab is verified");
     }
     for (const unsigned stock : {journalStockFlags | onStackBit, journalStockFlags | 0x1000000u,
                                  journalStockFlags & ~0x20u, journalStockFlags & ~pauseBit}) {
         unsigned flags = stock;
-        check(applyJournalProbe(flags, 1, 0, true, true, true, 0, true) == Decision::forwarded && flags == stock,
+        check(observeJournalShow(flags, 1, 0, true, true, true, 0, true) == Decision::forwarded && flags == stock,
               "Journal unfamiliar state forwarded unchanged");
     }
     for (unsigned mask = 0; mask < 8; ++mask) {
         unsigned flags = journalStockFlags;
-        check(applyJournalProbe(flags, 1, 0, mask & 1, mask & 2, mask & 4, mask == 7, true) == Decision::forwarded
+        check(observeJournalShow(flags, 1, 0, mask & 1, mask & 2, mask & 4, mask == 7, true) == Decision::forwarded
                   && flags == journalStockFlags, "Journal requires all ownership checks and no paused parent");
     }
     for (const unsigned result : {0u, 2u}) {
         unsigned flags = journalStockFlags;
-        check(applyJournalProbe(flags, 1, result, true, true, true, 0, false) == Decision::forwarded
+        check(observeJournalShow(flags, 1, result, true, true, true, 0, false) == Decision::forwarded
                   && flags == journalStockFlags, "refused tab handoff keeps the stock Journal pause");
     }
+    check(journalPage(0) == JournalPage::quests, "read the verified Quests tab");
+    check(journalPage(1) == JournalPage::stats, "read the verified Stats tab");
+    check(journalPage(2) == JournalPage::system, "read the verified System tab");
+    check(journalPage(2.5) == JournalPage::unknown && journalPage(-1) == JournalPage::unknown,
+          "unknown tab values cannot be mistaken for Quests");
+    check(journalCanRunWorld(JournalPage::quests, true, false), "verified Quests can release the pause");
+    check(!journalCanRunWorld(JournalPage::stats, true, false), "Stats keeps the stock pause");
+    check(!journalCanRunWorld(JournalPage::system, true, false), "direct System opening keeps the stock pause");
+    check(!journalCanRunWorld(JournalPage::unknown, true, false), "uncertain tab keeps the stock pause");
+    check(!journalCanRunWorld(JournalPage::quests, false, false), "unknown movie keeps the stock pause");
+    check(!journalCanRunWorld(JournalPage::quests, true, true), "return to Quests cannot unpause a busy System page");
+
     JournalTabs tabs;
     constexpr std::uintptr_t journalOpening = 400;
     constexpr auto leftTab = journalTabKey("Tab Left");
@@ -242,9 +307,9 @@ int main() {
     check(!tabs.take(journalOpening, 801), "same cached Journal does not inherit an earlier opening's input");
 
     unsigned journalFlags = journalStockFlags;
-    check(applyJournalProbe(journalFlags, 3, 0, true, true, true, 0, true) == Decision::forwarded
+    check(observeJournalShow(journalFlags, 3, 0, true, true, true, 0, true) == Decision::forwarded
               && journalFlags == journalStockFlags, "Journal Hide is forwarded unchanged");
-    check(applyJournalProbe(journalFlags, 1, 1, true, true, true, 0, true) == Decision::ignoredShow
+    check(observeJournalShow(journalFlags, 1, 1, true, true, true, 0, true) == Decision::ignoredShow
               && journalFlags == journalStockFlags, "Journal ignored Show is forwarded unchanged");
     DistanceClose distance;
     distance.begin();

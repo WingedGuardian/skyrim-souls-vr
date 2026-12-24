@@ -27,6 +27,110 @@ void fakeStockClose(EventSource* source, const RE::MenuOpenCloseEvent* event) {
     SetLastError(349);
 }
 
+void testLockModelTrace() {
+    std::array<std::byte, 0x40> manager{};
+    std::array<std::byte, 0x110> node{};
+    const auto store = [](auto& buffer, std::size_t offset, auto value) {
+        std::memcpy(buffer.data() + offset, &value, sizeof(value));
+    };
+    const auto sample = [&]() { return readLockModel(manager.data()); };
+    expect(!std::strcmp(sample().state, "no-manager"), "unknown controller is never followed");
+    store(manager, 0, image + 0x17f9e08);
+    expect(!std::strcmp(sample().state, "no-target"), "missing live target is reported");
+    store(manager, 0x38, node.data());
+    expect(!std::strcmp(sample().state, "unknown-node"), "unverified target has no transform sample");
+    store(node, 0, image + 0x17eec08);
+    store(node, 0x30, manager.data());
+    store(node, 0xa0, -10.f);
+    store(node, 0xa4, 20.f);
+    store(node, 0xa8, 30.f);
+    store(node, 0xac, 0.5f);
+    store(node, 0x10c, 0x20u);
+    const auto model = sample();
+    expect(!std::strcmp(model.state, "sampled") && model.parent && !model.hidden &&
+           model.x == -10 && model.y == 20 && model.z == 30 && model.scale == 0.5f,
+           "live node reports parent, VR flags and world transform");
+    store(node, 0, image + 0x18eb878);
+    store(node, 0x30, std::uintptr_t{});
+    store(node, 0x10c, 0x21u);
+    store(node, 0xac, 0.f);
+    const auto hidden = sample();
+    expect(!std::strcmp(hidden.state, "sampled") && !hidden.parent && hidden.hidden && hidden.scale == 0,
+           "hidden detached fade node is distinct from unavailable data");
+}
+
+void testTradeCloseRetry() {
+    PendingTradeClose pending{};
+    expect(!pending.ready(10, 100), "no retry without a verified trade open");
+    pending = {10, 20, 30, 1100, 100};
+    expect(pending.ready(10, 100), "retry starts on the first eligible movie update");
+    expect(!pending.ready(10, 124) && pending.ready(10, 125), "busy queues retry at a bounded cadence");
+    expect(pending.sameContext(10, 20, 30), "exact same trade, dialogue and actor can retry");
+    expect(!pending.sameContext(11, 20, 30) && !pending.sameContext(10, 21, 30) &&
+           !pending.sameContext(10, 20, 31), "changed trade, dialogue or actor revokes the retry");
+    expect(!pending.ready(10, 1100) && !pending.trade, "retry expires after one second");
+    pending = {10, 20, 30, 1100, 100};
+    expect(!pending.ready(11, 100) && !pending.trade, "retry is cleared on a different opening");
+}
+
+void testTradeDialogueHandler() {
+    const auto stockEntry = reinterpret_cast<std::uintptr_t>(&stock);
+    expect(qualifyTradeDialogueChain(stockEntry, stockEntry, {}).complete,
+           "stock trade close is accepted without foreign chaining");
+
+    constexpr std::uintptr_t firstCode = 128, secondCode = 480, thirdCode = 768, saved = 1024;
+    const Range dme[]{{firstCode, dmeDialogueNonShow}, {secondCode, dmeDialogueTail}};
+    const Range skip[]{{firstCode, instantSkipDialogueBody}};
+    // The third wrapper is a data-only fixture for multi-hop verification.
+    constexpr unsigned char fixtureEntryBytes[]{0x12, 0x34};
+    constexpr unsigned char fixtureTailBytes[]{0x56, 0x78};
+    const Range fixture[]{{firstCode, fixtureEntryBytes}, {thirdCode, fixtureTailBytes}};
+    auto* memory = static_cast<unsigned char*>(VirtualAlloc(nullptr, 3 * 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    expect(memory, "allocate trade dialogue wrapper fixtures");
+    const auto base = reinterpret_cast<std::uintptr_t>(memory);
+    const TradeDialogueWrapper wrappers[]{
+        {base, firstCode, saved, dme}, {base + 4096, firstCode, saved, skip},
+        {base + 8192, firstCode, saved, fixture}
+    };
+    const auto save = [](const TradeDialogueWrapper& wrapper, std::uintptr_t next) {
+        std::memcpy(reinterpret_cast<void*>(wrapper.image + wrapper.continuation), &next, sizeof(next));
+    };
+    for (const auto& wrapper : wrappers)
+        for (const auto& range : wrapper.closePath)
+            std::memcpy(reinterpret_cast<void*>(wrapper.image + range.rva), range.bytes.data(), range.bytes.size());
+    const auto dmeEntry = wrappers[0].image + firstCode;
+    const auto skipEntry = wrappers[1].image + firstCode;
+    const auto fixtureEntry = wrappers[2].image + firstCode;
+    save(wrappers[0], stockEntry);
+    save(wrappers[1], dmeEntry);
+    save(wrappers[2], skipEntry);
+    const auto admit = [&](std::uintptr_t handler) { return qualifyTradeDialogueChain(handler, stockEntry, wrappers); };
+    expect(admit(dmeEntry).complete && admit(dmeEntry).depth == 1,
+           "Dialogue Movement Enabler still forwards to stock");
+    expect(admit(fixtureEntry).complete && admit(fixtureEntry).depth == 3,
+           "three verified wrappers can forward to stock");
+    expect(!qualifyTradeDialogueChain(fixtureEntry, stockEntry, {}).complete,
+           "foreign chaining disabled rejects a known wrapper");
+    expect(!admit(skipEntry + 1).complete && admit(skipEntry + 1).stoppedAt == skipEntry + 1,
+           "a different entry in a recognized image is refused and reported");
+    memory[4096 + firstCode + 0x23] ^= 1;
+    expect(!admit(fixtureEntry).complete && admit(fixtureEntry).stoppedAt == skipEntry,
+           "modified middle wrapper refuses the whole chain");
+    memory[4096 + firstCode + 0x23] ^= 1;
+    memory[8192 + thirdCode + 1] ^= 1;
+    expect(!admit(fixtureEntry).complete, "a modified wrapper tail refuses the chain");
+    memory[8192 + thirdCode + 1] ^= 1;
+    save(wrappers[1], stockEntry);
+    expect(admit(fixtureEntry).complete && admit(fixtureEntry).depth == 2,
+           "verified wrappers may also forward directly to stock");
+    save(wrappers[1], fixtureEntry);
+    expect(!admit(fixtureEntry).complete, "cycles are refused");
+    save(wrappers[1], reinterpret_cast<std::uintptr_t>(&foreign));
+    expect(!admit(fixtureEntry).complete && admit(fixtureEntry).stoppedAt == reinterpret_cast<std::uintptr_t>(&foreign),
+           "unknown saved handler is refused and reported");
+    expect(VirtualFree(memory, 0, MEM_RELEASE) != 0, "release trade dialogue wrapper fixtures");
+}
+
 // Execute both the original rel32 CALL and the patched call through the
 // actual native bridge. The fixture owns these pages and uses no game state.
 void testCloseCall() {
@@ -77,6 +181,189 @@ void testCloseCall() {
     call(expectedSource, expectedEvent);
     expect(closeCalls == 2 && GetLastError() == 349, "inactive close bridge forwards stock exactly once");
     expect(VirtualFree(memory, 0, MEM_RELEASE) != 0, "release executable fixture");
+}
+
+unsigned visibilityCalls{};
+bool visibilityDecision{};
+const void* expectedDialogueSink{};
+const void* expectedDialogueUi{};
+
+const void* expectedDialogueEvent{};
+bool testVisibilityPredicate(const void* sink, const void* ui, const void* event) {
+    expect(sink == expectedDialogueSink && ui == expectedDialogueUi && event == expectedDialogueEvent,
+           "trade relay preserves the event sink, UI and native menu event");
+    ++visibilityCalls;
+    return visibilityDecision;
+}
+
+void testTradeVisibilityRelay() {
+    auto* memory = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    expect(memory, "allocate trade branch fixture");
+    constexpr unsigned char stub[]{
+        0x57, 0x53, 0x48, 0x83, 0xec, 0x28, // save rdi and rbx, reserve native shadow space
+        0x49, 0x8b, 0xf9,              // mov rdi, r9 (fixture event)
+        0x48, 0x8b, 0xc2,              // mov rax, rdx (fixture UI)
+        0x41, 0x83, 0xf8, 0,           // cmp r8d, 0 (fixture pause count)
+        0xe9, 107, 0, 0, 0             // jmp relay at +128
+    };
+    // The stock suppression path receives the displaced strings load in RBX.
+    constexpr unsigned char suppressed[]{0x8b, 0xc3, 0x48, 0x83, 0xc4, 0x28, 0x5b, 0x5f, 0xc3};
+    constexpr unsigned char restored[]{0x33, 0xc0, 0x48, 0x83, 0xc4, 0x28, 0x5b, 0x5f, 0xc3};
+    constexpr std::uintptr_t strings = 0x13572468;
+    const auto code = makeTradeVisibilityRelay(reinterpret_cast<std::uintptr_t>(&testVisibilityPredicate),
+        reinterpret_cast<std::uintptr_t>(&strings), reinterpret_cast<std::uintptr_t>(memory + 256),
+        reinterpret_cast<std::uintptr_t>(memory + 288));
+    std::memcpy(memory, stub, sizeof(stub));
+    std::memcpy(memory + 128, code.data(), code.size());
+    std::memcpy(memory + 256, suppressed, sizeof(suppressed));
+    std::memcpy(memory + 288, restored, sizeof(restored));
+    DWORD old{};
+    expect(VirtualProtect(memory, 4096, PAGE_EXECUTE_READ, &old) != 0 &&
+           FlushInstructionCache(GetCurrentProcess(), memory, 4096), "publish executable trade fixture");
+    const auto call = reinterpret_cast<unsigned (*)(const void*, const void*, unsigned, const void*)>(memory);
+    expectedDialogueSink = memory + 320;
+    expectedDialogueUi = memory + 352;
+    expectedDialogueEvent = memory + 384;
+    visibilityDecision = false;
+    expect(call(expectedDialogueSink, expectedDialogueUi, 1, expectedDialogueEvent) == strings && visibilityCalls == 0,
+           "a real pause keeps stock suppression and skips the trade decision");
+    expect(call(expectedDialogueSink, expectedDialogueUi, 0, expectedDialogueEvent) == 0 && visibilityCalls == 1,
+           "a non-trade event takes the stock restore path");
+    visibilityDecision = true;
+    expect(call(expectedDialogueSink, expectedDialogueUi, 0, expectedDialogueEvent) == strings && visibilityCalls == 2,
+           "an owned unpaused trade takes the stock suppression path");
+    visibilityDecision = false;
+    expect(call(expectedDialogueSink, expectedDialogueUi, 0, expectedDialogueEvent) == 0 && visibilityCalls == 3,
+           "when trade loses ownership the next event restores dialogue");
+    expect(VirtualFree(memory, 0, MEM_RELEASE) != 0, "release fixture-owned executable page");
+}
+
+const void* expectedRefreshMenu{};
+unsigned refreshCalls{};
+
+void testRefreshPredicate(const void* menu) {
+    expect(menu == expectedRefreshMenu, "topic refresh forwards the saved native Dialogue menu");
+    ++refreshCalls;
+}
+
+void testTradeRefreshRelay() {
+    auto* memory = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    expect(memory, "allocate topic refresh fixture");
+    constexpr unsigned char stub[]{
+        0x55, 0x48, 0x81, 0xec, 0x80, 0, 0, 0, // push rbp and reserve shadow space
+        0x48, 0x8b, 0xec,                      // mov rbp, rsp
+        0x48, 0x89, 0x4d, 0x70,                // save the Dialogue menu at [rbp+0x70]
+        0xe9, 108, 0, 0, 0                    // jmp relay at +128
+    };
+    constexpr unsigned char continuation[]{
+        0xb8, 42, 0, 0, 0,                    // return a sentinel from the native continuation
+        0x48, 0x81, 0xc4, 0x80, 0, 0, 0, 0x5d, 0xc3
+    };
+    const auto code = makeTradeRefreshRelay(reinterpret_cast<std::uintptr_t>(&testRefreshPredicate),
+                                             reinterpret_cast<std::uintptr_t>(memory + 256));
+    std::memcpy(memory, stub, sizeof(stub));
+    std::memcpy(memory + 128, code.data(), code.size());
+    std::memcpy(memory + 256, continuation, sizeof(continuation));
+    DWORD old{};
+    expect(VirtualProtect(memory, 4096, PAGE_EXECUTE_READ, &old) != 0 &&
+           FlushInstructionCache(GetCurrentProcess(), memory, 4096), "publish topic refresh fixture");
+    expectedRefreshMenu = memory + 320;
+    const auto call = reinterpret_cast<unsigned (*)(const void*)>(memory);
+    expect(call(expectedRefreshMenu) == 42 && refreshCalls == 1,
+           "topic refresh resumes its native continuation after one helper call");
+    expect(VirtualFree(memory, 0, MEM_RELEASE) != 0, "release topic refresh fixture");
+}
+
+const void* placementBarterName{};
+const void* placementContainerName{};
+bool merchantStacked{}, followerStacked{};
+unsigned placementCalls{};
+
+bool fakePlacementMenuOpen(const RE::UI*, const RE::BSFixedString* name) {
+    ++placementCalls;
+    SetLastError(name == placementBarterName ? 103 : 104);
+    return (name == placementBarterName && merchantStacked) ||
+           (name == placementContainerName && followerStacked);
+}
+
+void testFollowerPanelPlacement() {
+    constexpr auto size = dialogueInputSuppressionByte + 1;
+    auto* memory = static_cast<unsigned char*>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT,
+                                                            PAGE_EXECUTE_READWRITE));
+    expect(memory != nullptr, "allocate native placement fixture");
+    const auto previousImage = image;
+    image = reinterpret_cast<std::uintptr_t>(memory);
+    auto& mode = *reinterpret_cast<unsigned*>(memory + containerMode);
+    auto& suppressed = memory[dialogueInputSuppressionByte];
+    alignas(RE::InterfaceStrings) std::array<std::byte, sizeof(RE::InterfaceStrings)> names{};
+    const auto* strings = reinterpret_cast<const RE::InterfaceStrings*>(names.data());
+    *reinterpret_cast<const RE::InterfaceStrings**>(memory + dialogueStringsGlobal) = strings;
+    placementBarterName = &strings->barterMenu;
+    placementContainerName = &strings->containerMenu;
+
+    auto& trampoline = SKSE::GetTrampoline();
+    trampoline.set_trampoline(memory + 0x1000, 128);
+    for (const auto& range : followerPanelPlacementRanges)
+        std::memcpy(memory + range.rva, range.bytes.data(), range.bytes.size());
+    const auto patch = memory + tradePlacementWord;
+    const auto check = patch[6];
+    patch[6] ^= 1;
+    expect(!installFollowerPanelPlacement() && patch[6] != check, "changed placement site refuses publication");
+    patch[6] = check;
+    expect(installFollowerPanelPlacement() && patch[0] == 1 && patch[1] == 0xe8 &&
+           patch[6] == 0x84 && patch[7] == 0xc0, "only the placement query is redirected");
+
+    // Native query stand-in, placed after the code fingerprint is checked.
+    const std::array<unsigned char, 6> jump{0xff, 0x25, 0, 0, 0, 0};
+    const auto fn = reinterpret_cast<std::uintptr_t>(&fakePlacementMenuOpen);
+    std::memcpy(memory + nativeIsMenuOpen, jump.data(), jump.size());
+    std::memcpy(memory + nativeIsMenuOpen + jump.size(), &fn, sizeof(fn));
+    expect(FlushInstructionCache(GetCurrentProcess(), memory + nativeIsMenuOpen, 14) != 0,
+           "publish menu query fixture");
+    const auto* suppliedUi = reinterpret_cast<const RE::UI*>(memory + 0x2000);
+    registeredUi = const_cast<RE::UI*>(suppliedUi);
+    const auto priorClose = closePatch;
+    closePatch = 0;
+    slot(container) = &bridge<container>;
+    container.installed = true;
+    followerOpeningIdentity.store(1);
+    active.store(true);
+    nativeTradeArmed.store(true);
+    mode = 3;
+    suppressed = 1;
+
+    const auto query = [&](bool expected, unsigned calls, const char* label) {
+        placementCalls = 0;
+        const bool result = keepTradePanelPlaced(suppliedUi, &strings->barterMenu);
+        expect(result == expected && placementCalls == calls && GetLastError() == 103, label);
+    };
+    merchantStacked = true;
+    query(true, 1, "merchant retains its original placement decision");
+    merchantStacked = false;
+    followerStacked = true;
+    query(true, 2, "verified active gear exchange takes the merchant placement exception");
+    suppressed = 0;
+    query(false, 1, "open dialogue without suppression keeps the native placement rule");
+    suppressed = 1;
+    mode = 0;
+    query(false, 1, "ordinary containers stay on the native route");
+    mode = 3;
+    followerStacked = false;
+    query(false, 2, "a stale identity cannot keep a closed container anchored");
+    followerStacked = true;
+    slot(container) = foreign;
+    query(false, 1, "foreign ownership preserves native placement");
+    slot(container) = &bridge<container>;
+    followerOpeningIdentity.store(0);
+    query(false, 1, "closed follower restores the native placement rule");
+
+    container.installed = false;
+    active.store(false);
+    nativeTradeArmed.store(false);
+    closePatch = priorClose;
+    registeredUi = nullptr;
+    image = previousImage;
+    expect(VirtualFree(memory, 0, MEM_RELEASE) != 0, "release placement fixture");
 }
 
 unsigned hideCalls{};
@@ -177,7 +464,7 @@ void testFollowerTraceSamples() {
     stick.type = static_cast<unsigned>(RE::INPUT_EVENT_TYPE::kThumbstick);
     stick.code = RE::ThumbstickEvent::InputTypes::kLeftThumbstick;
     button.held = 1;
-    auto samples = sampleFollowerInput(button.event(), FollowerInputState::dialogueAndTrade, 1000);
+    auto samples = sampleTradeInput(button.event(), FollowerInputState::dialogueAndTrade, 1000, 2).samples;
     expect(!samples[0].event && !samples[1].event, "follower trace ignores repeats and neutral axes");
     button.held = 0;
     stick.x = -0.75f;
@@ -188,15 +475,52 @@ void testFollowerTraceSamples() {
     stick.next = button.event();
     expect(!controllerOnlyBatch(button.event()), "malformed cyclic input retains stock routing");
     stick.next = nullptr;
-    samples = sampleFollowerInput(button.event(), FollowerInputState::dialogueAndTrade, 1000);
+    samples = sampleTradeInput(button.event(), FollowerInputState::dialogueAndTrade, 1000, 2).samples;
     expect(samples[0].event == button.event() && samples[0].id == button.code &&
            samples[1].event == stick.event() && samples[1].id == stick.code,
            "follower trace samples fresh buttons and signed stick deflection");
-    samples = sampleFollowerInput(button.event(), FollowerInputState::dialogueAndTrade, 1200);
+    samples = sampleTradeInput(button.event(), FollowerInputState::dialogueAndTrade, 1200, 2).samples;
     expect(!samples[0].event && !samples[1].event, "follower overlap sampling is rate limited");
-    samples = sampleFollowerInput(button.event(), FollowerInputState::trade, 1200);
+    samples = sampleTradeInput(button.event(), FollowerInputState::trade, 1200, 2).samples;
     expect(samples[0].event == button.event() && samples[1].event == stick.event(),
            "trade after dialogue closes has its own sampling budget");
+
+    ControllerEventFixture right = stick;
+    right.code = RE::ThumbstickEvent::InputTypes::kRightThumbstick;
+    right.x = 0;
+    right.y = 0.9f;
+    stick.next = right.event();
+    ControllerEventFixture other = stick;
+    other.code = 99;
+    other.next = stick.event();
+    other.x = 0.5f;
+    const auto merchant = sampleTradeInput(other.event(), FollowerInputState::closed, 1200, 3);
+    expect(merchant.opening == 3 && merchant.tick == 1200 && merchant.samples[1].x == -0.75f &&
+           merchant.samples[2].y == 0.9f && merchant.direction == -1,
+           "both merchant sticks survive a single poll with unavailable native direction");
+    const auto follower = sampleTradeInput(stick.event(), FollowerInputState::trade, 1200, 2);
+    expect(!follower.samples[1].event && follower.samples[2].event == right.event(),
+           "a busy left stick cannot exhaust the right stick or merchant budget");
+}
+
+void testTradeNodeYaw() {
+    std::array<std::byte, 0x110> node{};
+    const void* slot = nullptr;
+    expect(std::isnan(tradeNodeYaw(nullptr)) && std::isnan(tradeNodeYaw(&slot)),
+           "missing VR nodes have unknown yaw");
+    slot = node.data();
+    expect(std::isnan(tradeNodeYaw(&slot)), "vertical or degenerate forward axis has unknown yaw");
+    RE::NiMatrix3 rotation;
+    const auto yaw = [&] {
+        std::memcpy(node.data() + 0x7c, &rotation, sizeof(rotation));
+        return tradeNodeYaw(&slot);
+    };
+    expect(yaw() == 0, "forward-facing UI has zero yaw");
+    rotation.entry[1][1] = 0;
+    rotation.entry[0][1] = -1;
+    expect(std::abs(yaw() + 90) < 0.01, "UI yaw preserves turn direction");
+    rotation.entry[0][1] = std::numeric_limits<float>::infinity();
+    expect(std::isnan(yaw()), "invalid transforms do not resemble turns");
 }
 
 unsigned focusMenuCalls{}, focusGameplayCalls{}, focusMarks{}, focusReleases{}, foreignBatches{};
@@ -263,6 +587,39 @@ void testDialogueTradeHandoff(ControllerEventFixture& button) {
         followerTradeOwnsContext.store(false);
         expect(deliverMenuInput(nullptr, &fixtureEvent, nullptr, true) == Return::kStop,
                "ordinary dialogue keeps its input handling");
+        const std::uintptr_t eventTable[]{0, reinterpret_cast<std::uintptr_t>(&fixtureHasId)};
+        ControllerEventFixture axis;
+        axis.vtable = reinterpret_cast<std::uintptr_t>(eventTable);
+        axis.code = RE::ThumbstickEvent::InputTypes::kLeftThumbstick;
+        axis.type = static_cast<unsigned>(RE::INPUT_EVENT_TYPE::kThumbstick);
+        axis.y = -0.75f;
+        fixtureEvent = axis.event();
+        HANDLE reader{};
+        const auto previousLog = logHandle;
+        expect(CreatePipe(&reader, &logHandle, nullptr, 0), "capture trade diagnostics");
+        tradeStateDiagnostics = true;
+        tradeInputOpening.store(4);
+        followerTradeOwnsContext.store(true);
+        expect(deliverMenuInput(nullptr, &fixtureEvent, nullptr, true) == Return::kContinue,
+               "tracing preserves follower handoff");
+        tradeInputOpening.store(5);
+        followerTradeOwnsContext.store(false);
+        expect(deliverMenuInput(nullptr, &fixtureEvent, nullptr, true) == Return::kStop,
+               "tracing preserves merchant handler result");
+        tradeInputOpening.store(0);
+        tradeStateDiagnostics = false;
+        CloseHandle(logHandle);
+        logHandle = previousLog;
+        char lines[1024]{};
+        DWORD length{};
+        expect(ReadFile(reader, lines, sizeof(lines) - 1, &length, nullptr) && length,
+               "input trace reached the log");
+        CloseHandle(reader);
+        expect(std::strstr(lines, "Follower input") && std::strstr(lines, "Merchant input") &&
+               std::strstr(lines, "opening=4 exitOpening=4 route=bypass axes=0.000,-0.750->0.000,-0.750") &&
+               std::strstr(lines, "opening=5 exitOpening=5 route=chain"),
+               "logs distinguish the actual routes and retain signed input across dispatch");
+        fixtureEvent = button.event();
         followerTradeOwnsContext.store(true);
         saved = &fakeDialogueMenuInput;
         expect(deliverMenuInput(nullptr, &fixtureEvent, nullptr, true) == Return::kStop,
@@ -572,10 +929,17 @@ void testSlots() {
     VirtualQuery(memory, &protection, sizeof(protection));
     expect(protection.Protect == PAGE_READONLY, "protection restored on mismatch");
     expect(VirtualFree(memory, 0, MEM_RELEASE) != 0, "release fixture data");
+    testTradeDialogueHandler();
+    testTradeCloseRetry();
+    testLockModelTrace();
+    testTradeVisibilityRelay();
+    testTradeRefreshRelay();
     testCloseCall();
     testHideDispatch();
-    testControllerFocusDispatch();
     testFollowerTraceSamples();
+    testControllerFocusDispatch();
+    testTradeNodeYaw();
+    testFollowerPanelPlacement();
     std::printf("%u Windows slot, close dispatch and forwarding checks passed\n", tests);
 }
 }

@@ -1,10 +1,15 @@
 #include <SKSE/Impl/PCH.h>
 #include <SKSE/SKSE.h>
 #include <RE/B/BSModelDB.h>
+#include <RE/B/BSResourceNiBinaryStream.h>
 #include <RE/B/ButtonEvent.h>
 #include <RE/G/GFxEvent.h>
 #include <RE/G/GFxMovieView.h>
+#include <RE/G/GFxMovieDef.h>
+#include <RE/G/GFxFunctionHandler.h>
+#include <RE/G/GFxValue.h>
 #include <RE/I/IMenu.h>
+#include <RE/I/InterfaceStrings.h>
 #include <RE/I/IUIMessageData.h>
 #include <RE/L/LockpickingMenu.h>
 #include <RE/P/PlayerCharacter.h>
@@ -15,12 +20,15 @@
 #include <RE/U/UI.h>
 #include <RE/M/MenuEventHandler.h>
 #include <RE/M/MenuOpenCloseEvent.h>
+#include <RE/M/MenuTopicManager.h>
+#include <RE/N/NiControllerSequence.h>
 #include <Windows.h>
 #include <intrin.h>
 #include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <limits>
 #include <cstdio>
 #include "menu_policy.hpp"
@@ -44,6 +52,27 @@ struct TraceCadence {
     }
 };
 
+struct PendingTradeClose {
+    std::uintptr_t trade{}, dialogue{};
+    std::uint32_t speaker{};
+    std::uint64_t expires{}, nextAttempt{};
+
+    bool ready(std::uintptr_t opening, std::uint64_t now) noexcept {
+        if (!trade) return false;
+        if (now >= expires || trade != opening) {
+            *this = {};
+            return false;
+        }
+        if (now < nextAttempt) return false;
+        nextAttempt = now + 25;
+        return true;
+    }
+
+    bool sameContext(std::uintptr_t opening, std::uintptr_t conversation, std::uint32_t actor) const noexcept {
+        return trade == opening && dialogue == conversation && speaker == actor;
+    }
+};
+
 struct Target {
     const char* name;
     std::uintptr_t vtable, process;
@@ -53,6 +82,7 @@ struct Target {
     std::atomic<unsigned> samples{};
     std::atomic_flag foreignCallerLogged{};
     unsigned closeSamples{};
+    TradeTrace tradeTrace{};  // Native UI locks only.
     std::atomic<bool> traceProcess{};
     TraceCadence traceUpdates{};
     std::atomic<unsigned> traceShows{};
@@ -62,6 +92,7 @@ struct Target {
     DistanceClose distanceClose{};
     std::uint64_t nextDistanceSample{};
     bool advanceInstalled{};
+    PendingTradeClose pendingTradeClose{};
     // The verified queue path copies this pointer as an opaque, non-owning tag.
     RE::IUIMessageData closeTag{};
 };
@@ -96,9 +127,16 @@ std::atomic_flag attempted{};
 bool followerInputDiagnostics{};
 bool followerContextVerified{};
 bool followerRoutingEnabled{};
+bool closeTradeDialogue{};
+bool tradeCloseDiagnostics{};
+bool tradeStateDiagnostics{};
+bool tradeDirectionVerified{};
+// Only a number crosses from the UI lock to input dispatch. Odd IDs denote barter.
+std::atomic<unsigned> tradeInputOpening{};
 bool dialogueTradeInstalled{};
 std::atomic<bool> followerTradeOwnsContext{};
-std::uintptr_t followerOpeningIdentity{};  // Native UI message locks only.
+// Published under the UI message locks. The placement check only tests presence.
+std::atomic<std::uintptr_t> followerOpeningIdentity{};
 enum class FollowerInputState { closed, trade, dialogueAndTrade };
 std::atomic<FollowerInputState> followerInputState{};
 HANDLE logHandle = INVALID_HANDLE_VALUE;
@@ -149,15 +187,28 @@ bool bookTimingEnabled{};
 bool bookDeferredEnabled{};
 bool lockDeferredEnabled{};
 std::uintptr_t lockOpeningIdentity{};  // Native UI message locks only.
+LockSetup lockSetup{};  // Same locks and lifetime as lockOpeningIdentity.
 std::atomic<std::uintptr_t> lockUpdateOpening{};
 bool lockFrameHandoff{};
+std::atomic<RE::NiControllerSequence*> lockRotationSequence{};
+std::uint64_t lockRotationPatch{};  // Native UI message locks only.
+
+void clearLockRotation() noexcept {
+    if (auto* sequence = lockRotationSequence.exchange(nullptr, std::memory_order_acq_rel))
+        sequence->DecRefCount();
+}
 unsigned bookTimingSamples{};
 SRWLOCK journalTabsLock = SRWLOCK_INIT;
 JournalTabs journalTabs;
 bool journalTabHandoff{};
+RE::GFxMovie* journalShimMovie{};  // UI message locks only; the menu owns the movie.
+std::atomic<RE::GFxMovie*> journalUnpausedMovie{};
+std::atomic<JournalPage> journalDeferredPage{JournalPage::unknown};
+std::atomic<bool> journalKeepPaused{};
+std::atomic<std::uint64_t> journalOpeningSerial{};
 std::atomic<unsigned> journalTabDeliveries{};
 std::atomic<unsigned> journalTabExpirations{};
-enum class JournalPhase : unsigned { locks, focus, ready };
+enum class JournalPhase : unsigned { locks, focus, ready, unsupportedMovie, shimRefused, deferred };
 std::atomic<unsigned> journalPhases{};
 std::atomic<bool> journalTabsOpen{};
 
@@ -169,6 +220,11 @@ void recordJournalPhase(JournalPhase phase, const char* line) noexcept {
 void resetJournalTabs(std::uintptr_t identity = 0) noexcept {
     AcquireSRWLockExclusive(&journalTabsLock);
     journalTabs.reset(identity);
+    journalShimMovie = nullptr;
+    journalUnpausedMovie.store(nullptr, std::memory_order_release);
+    journalDeferredPage.store(JournalPage::unknown, std::memory_order_release);
+    journalKeepPaused.store(false, std::memory_order_release);
+    journalOpeningSerial.fetch_add(1, std::memory_order_release);
     journalTabsOpen.store(identity != 0, std::memory_order_release);
     ReleaseSRWLockExclusive(&journalTabsLock);
 }
@@ -230,7 +286,9 @@ void __declspec(noinline) dispatchClose(EventSource* source, const RE::MenuOpenC
             if (lockOpeningIdentity && !std::strcmp(event->menuName.c_str(), lockpicking.name) &&
                 offStack(*ui, reinterpret_cast<const RE::IMenu*>(lockOpeningIdentity))) {
                 lockOpeningIdentity = 0;
+                lockSetup = {};
                 lockUpdateOpening.store(0, std::memory_order_release);
+                clearLockRotation();
             }
             for (auto* target : targets) {
                 if (!target->openedIdentity || std::strcmp(event->menuName.c_str(), target->name)) continue;
@@ -243,6 +301,7 @@ void __declspec(noinline) dispatchClose(EventSource* source, const RE::MenuOpenC
                         followerTradeOwnsContext.store(false, std::memory_order_release);
                     }
                     if (target == &journal && journalTabHandoff) resetJournalTabs();
+                    target->pendingTradeClose = {};
                     target->openedIdentity = 0;
                 }
                 if (target->closeSamples++ < 12) {
@@ -364,6 +423,73 @@ struct LockTrace {
     float pickAngle;
     float lockAngle;
 };
+
+struct LockModelTrace {
+    const char* state;
+    unsigned parent, hidden;
+    float x, y, z, scale;
+};
+
+// ModelDB can return a template. Inspect the live controller target instead.
+// Snapshot borrowed objects without calling into the renderer or retaining pointers.
+LockModelTrace readLockModel(const void* controller) noexcept {
+    constexpr std::uintptr_t manager = 0x17f9e08, node = 0x17eec08, fadeNode = 0x18eb878;
+    std::array<std::byte, 0x40> owner{};
+    std::array<std::byte, 0x110> root{};
+    const auto process = GetCurrentProcess();
+    if (!controller || !ReadProcessMemory(process, controller, owner.data(), owner.size(), nullptr) ||
+        traceRead<std::uintptr_t>(owner.data(), 0) != image + manager)
+        return {"no-manager"};
+    const auto* target = traceRead<const void*>(owner.data(), 0x38);
+    if (!target || !ReadProcessMemory(process, target, root.data(), root.size(), nullptr))
+        return {"no-target"};
+    const auto type = traceRead<std::uintptr_t>(root.data(), 0);
+    if (type != image + node && type != image + fadeNode) return {"unknown-node"};
+    if (!ReadProcessMemory(process, controller, owner.data(), owner.size(), nullptr) ||
+        traceRead<std::uintptr_t>(owner.data(), 0) != image + manager ||
+        traceRead<const void*>(owner.data(), 0x38) != target)
+        return {"changed"};
+    // VR NiAVObject has its world transform at +0x7c and its flags at +0x10c.
+    return {"sampled", unsigned(traceRead<void*>(root.data(), 0x30) != nullptr),
+            traceRead<unsigned>(root.data(), 0x10c) & 1u,
+            traceRead<float>(root.data(), 0xa0), traceRead<float>(root.data(), 0xa4),
+            traceRead<float>(root.data(), 0xa8), traceRead<float>(root.data(), 0xac)};
+}
+
+void traceLockModels(const void* menu, bool setup, std::uint64_t tick) noexcept {
+    static TraceCadence inputSamples;
+    static std::atomic<unsigned> openings{};
+    if (setup ? openings.fetch_add(1, std::memory_order_relaxed) >= 24 : !inputSamples.take(tick, 250, 80)) return;
+    const auto previous = GetLastError();
+    const auto sample = [&](const char* part, std::size_t offset) {
+        const auto model = readLockModel(traceRead<const void*>(menu, offset));
+        char line[320]{};
+        std::snprintf(line, sizeof(line),
+                      "Lock model tick=%llu phase=%s part=%s state=%s parent=%u hidden=%u xyz=%.2f,%.2f,%.2f scale=%.4g\n",
+                      tick, setup ? "setup" : "input", part, model.state, model.parent, model.hidden,
+                      model.x, model.y, model.z, model.scale);
+        record(line);
+    };
+    sample("lock", 0x98);
+    sample("pick", 0xb0);
+    SetLastError(previous);
+}
+
+struct LockMechanics {
+    float limit, breakSeconds, sweetSpot, fullWidth, partialWidth;
+    std::uint32_t broken;
+    unsigned tension;
+};
+
+LockMechanics readLockMechanics(const void* menu) noexcept {
+    // VR's native limit calculation reads 0x108/0x10c/0x110 and writes 0xf4.
+    // The damage path reads 0xf8 as its break-time denominator and increments
+    // the broken-pick counter at 0x114.
+    return {traceRead<float>(menu, 0xf4), traceRead<float>(menu, 0xf8),
+            traceRead<float>(menu, 0x108), traceRead<float>(menu, 0x10c),
+            traceRead<float>(menu, 0x110), traceRead<std::uint32_t>(menu, 0x114),
+            traceRead<unsigned char>(menu, 0x11a)};
+}
 
 bool onNativeMainThread(DWORD thread) noexcept {
     const auto* engine = *reinterpret_cast<void* const*>(image + 0x2feb7a0);
@@ -503,6 +629,7 @@ __declspec(noinline) RE::UI_MESSAGE_RESULTS bridge(RE::IMenu* menu, RE::UIMessag
                 } else {
                     lockOpeningIdentity = lockDeferredEnabled && pausedOpening
                         ? reinterpret_cast<std::uintptr_t>(menu) : 0;
+                    lockSetup = {};
                     lockUpdateOpening.store(lockFrameHandoff ? lockOpeningIdentity : 0, std::memory_order_release);
                     ready = false;
                 }
@@ -524,24 +651,27 @@ __declspec(noinline) RE::UI_MESSAGE_RESULTS bridge(RE::IMenu* menu, RE::UIMessag
         }
         auto after = before;
         const auto action = &target == &journal
-            ? applyJournalProbe(after, message.type.underlying(), static_cast<unsigned>(result),
+            ? observeJournalShow(before, message.type.underlying(), static_cast<unsigned>(result),
                                 ready, nameMatches, true, ui->numPausesGame, journalTabHandoff)
             : applyShow(after, message.type.underlying(), static_cast<unsigned>(result), ready, nameMatches, true);
-        if (action == Decision::changed) {
+        if (action == Decision::changed || action == Decision::trackPaused) {
             target.openedIdentity = reinterpret_cast<std::uintptr_t>(menu);
             if constexpr (&target == &container)
                 followerOpeningIdentity = followerOpening ? target.openedIdentity : 0;
             if constexpr (&target == &container || &target == &barter || &target == &gift) {
-                if (target.advanceInstalled) {
+                target.pendingTradeClose = {};
+                if (target.advanceInstalled && configuredMenus.autoCloseDistance != 0) {
                     target.distanceClose.begin();
                     target.nextDistanceSample = 0;
                     target.handle = followerOpening ? 0 : distanceTarget(target);
                 }
             }
-            menu->menuFlags.reset(RE::IMenu::Flag::kPausesGame);
             if constexpr (&target == &journal) {
-                if (journalTabHandoff) resetJournalTabs(target.openedIdentity);
-                menu->menuFlags.reset(RE::IMenu::Flag::kFreezeFrameBackground);
+                // Native Show can restore directly onto System. Start with the
+                // native pause and verify the actual stacked movie before releasing.
+                resetJournalTabs(target.openedIdentity);
+            } else {
+                menu->menuFlags.reset(RE::IMenu::Flag::kPausesGame);
             }
         }
         if (target.samples.fetch_add(1, std::memory_order_relaxed) < 12) {
@@ -660,6 +790,101 @@ Process chooseOriginal(Target& target, Process stock, bool chainForeign) noexcep
 }
 
 bool rangeMatches(std::uintptr_t address, const unsigned char* bytes, std::size_t size) noexcept;
+bool queueEmpty(RE::UIMessageQueue& queue) noexcept;
+bool recognizedQueue(const RE::UIMessageQueue& queue) noexcept;
+
+// DialogueMenu's type-3 dispatch follows the native no-data close path.
+constexpr std::uintptr_t dialogueVtable = 0x17344a0, dialogueProcess = 0x8a14a0;
+constexpr unsigned char dialogueHideEntry[]{
+    0x40, 0x53, 0x56, 0x57, 0x48, 0x81, 0xec, 0x90, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x44,
+    0x24, 0x30, 0xfe, 0xff, 0xff, 0xff, 0x48, 0x8b, 0xf9, 0x33, 0xf6, 0x8b, 0x4a, 0x08,
+    0x85, 0xc9, 0x0f, 0x84, 0x69, 0x02, 0x00, 0x00, 0x83, 0xe9, 0x01, 0x0f, 0x84, 0xd3,
+    0x01, 0x00, 0x00, 0x83, 0xe9, 0x02, 0x74, 0x21, 0x83, 0xf9, 0x03, 0x75, 0x0d
+};
+
+constexpr unsigned char dialogueNoDataClose[]{
+    0x48, 0x8b, 0x42, 0x10, 0x48, 0x85, 0xc0, 0x74, 0x73
+};
+constexpr unsigned char dialogueCloseStart[]{
+    0x48, 0x8d, 0x0d, 0xba, 0xa1, 0xe0, 0x00, 0xe8, 0x15, 0xb3, 0x00, 0x00
+};
+
+// Dialogue Movement Enabler VR 2.3.0 writes this wrapper into slot 4.
+// On every message except Show, the wrapper jumps straight to its saved handler
+// with the original menu and message. Match that path and its continuation.
+constexpr std::uintptr_t dmeDialogueEntry = 0x25000, dmeDialogueForward = 0x25445,
+                         dmeDialogueOriginal = 0xd8328;
+constexpr unsigned char dmeDialogueNonShow[]{
+    0x48, 0x89, 0x5c, 0x24, 0x18, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41,
+    0x57, 0x48, 0x8b, 0xec, 0x48, 0x83, 0xec, 0x40, 0x4c, 0x8b, 0xe2, 0x48, 0x89, 0x4d, 0xf8,
+    0x33, 0xdb, 0x89, 0x5d, 0xf0, 0x83, 0x7a, 0x08, 0x01, 0x0f, 0x85, 0x18, 0x04, 0x00, 0x00
+};
+constexpr unsigned char dmeDialogueTail[]{
+    0x48, 0x8b, 0x05, 0xdc, 0x2e, 0x0b, 0x00, 0x49, 0x8b, 0xd4, 0x48, 0x8b, 0x4d, 0xf8, 0x48, 0x8b,
+    0x9c, 0x24, 0x90, 0x00, 0x00, 0x00, 0x48, 0x83, 0xc4, 0x40, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d,
+    0x41, 0x5c, 0x5f, 0x5e, 0x5d, 0x48, 0xff, 0xe0
+};
+
+// Instantly Skip branches on message values 0 and 1. Hide (3) forwards
+// to the saved handler.
+constexpr unsigned char instantSkipDialogueBody[]{
+    0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x20, 0x80, 0x3d, 0x59, 0xb3, 0x09, 0x00,
+    0x00, 0x48, 0x8b, 0xda, 0x8b, 0x42, 0x08, 0x48, 0x8b, 0xf9, 0x74, 0x04, 0x85, 0xc0, 0xeb, 0x03,
+    0x83, 0xf8, 0x01, 0x75, 0x05, 0xe8, 0x26, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x05, 0x3f, 0xb3, 0x09,
+    0x00, 0x48, 0x8b, 0xd3, 0x48, 0x8b, 0xcf, 0x48, 0x8b, 0x5c, 0x24, 0x30, 0x48, 0x83, 0xc4, 0x20,
+    0x5f, 0x48, 0xff, 0xe0
+};
+
+constexpr Range dmeDialogueCloseRanges[]{
+    {dmeDialogueEntry, dmeDialogueNonShow}, {dmeDialogueForward, dmeDialogueTail}
+};
+constexpr Range instantSkipDialogueCloseRanges[]{{0x10f0, instantSkipDialogueBody}};
+
+struct TradeDialogueWrapper {
+    std::uintptr_t image, entry, continuation;
+    std::span<const Range> closePath;
+};
+std::array<TradeDialogueWrapper, 2> tradeDialogueWrappers{};
+
+struct TradeDialogueChain {
+    bool complete;
+    std::uintptr_t stoppedAt;
+    unsigned depth;
+};
+
+TradeDialogueChain qualifyTradeDialogueChain(std::uintptr_t handler, std::uintptr_t stock,
+                                           std::span<const TradeDialogueWrapper> wrappers) noexcept {
+    for (unsigned depth = 0; ; ++depth) {
+        if (handler == stock) return {true, 0, depth};
+        if (depth >= wrappers.size()) return {false, handler, depth};
+        const auto wrapper = std::find_if(wrappers.begin(), wrappers.end(), [handler](const auto& candidate) {
+            return candidate.image && handler == candidate.image + candidate.entry;
+        });
+        if (wrapper == wrappers.end() || !std::ranges::all_of(wrapper->closePath, [&](const Range& range) {
+                return rangeMatches(wrapper->image + range.rva, range.bytes.data(), range.bytes.size());
+            })) return {false, handler, depth};
+        std::uintptr_t next{};
+        if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(wrapper->image + wrapper->continuation),
+                               &next, sizeof(next), nullptr)) return {false, handler, depth};
+        handler = next;
+    }
+}
+
+std::uintptr_t tradeDialogueSlot() noexcept {
+    return traceRead<std::uintptr_t>(reinterpret_cast<const void*>(image + dialogueVtable), 0x20);
+}
+
+const char* tradeCloseContractFailure() noexcept {
+    if (!rangeMatches(image + dialogueProcess, dialogueHideEntry, sizeof(dialogueHideEntry)))
+        return "dialogue-dispatch-code";
+    if (!rangeMatches(image + 0x8a14f3, dialogueNoDataClose, sizeof(dialogueNoDataClose)))
+        return "dialogue-data-check-code";
+    if (!rangeMatches(image + 0x8a156f, dialogueCloseStart, sizeof(dialogueCloseStart)))
+        return "dialogue-close-code";
+    if (!rangeMatches(image + nativeQueueAdd, closeCode175a10, sizeof(closeCode175a10)))
+        return "queue-add-code";
+    return nullptr;
+}
 
 template<class Event>
 using JournalInput = bool (*)(RE::MenuEventHandler*, Event*);
@@ -765,27 +990,47 @@ bool publishTrace(std::uintptr_t slotRva, Range code, Function observer) noexcep
     return false;
 }
 
-TraceCadence lockInputSamples{};
+// Separate axis budgets so simultaneous neutral events on one hand do not
+// suppress the other hand's positioning or tension readings.
+std::array<TraceCadence, 2> lockInputSamples{};
+bool lockMechanicsDiagnostics{};
 using LockInput = bool (*)(RE::MenuEventHandler*, RE::ThumbstickEvent*);
 
 bool observeLockInput(RE::MenuEventHandler* handler, RE::ThumbstickEvent* event) {
     const auto original = reinterpret_cast<LockInput>(image + lockpickingThumbstickCode.rva);
     const auto tick = GetTickCount64();
-    if (!event || !lockInputSamples.take(tick, 125)) return original(handler, event);
+    if (!event) return original(handler, event);
+    const auto device = static_cast<unsigned>(event->GetDevice());
+    const auto id = event->GetIDCode();
+    const bool position = device == 6 && id == 11;
+    const bool tension = device == 5 && id == 12;
+    if ((!position && !tension) || !lockInputSamples[position ? 0 : 1].take(tick, 50, 180))
+        return original(handler, event);
 
     const auto* menu = reinterpret_cast<const std::byte*>(handler) - 0x40;
     if (traceRead<std::uintptr_t>(menu, 0) != image + lockpickingVtable) return original(handler, event);
     const auto before = readLockTrace(menu);
-    const auto device = static_cast<unsigned>(event->GetDevice());
-    const auto id = event->GetIDCode();
+    const auto flags = traceRead<std::uint32_t>(menu, 0x1c);
+    const auto mechanics = lockMechanicsDiagnostics && before.initialized ? readLockMechanics(menu) : LockMechanics{};
+    if (lockMechanicsDiagnostics && before.initialized) traceLockModels(menu, false, tick);
     const auto x = event->xValue;
     const auto y = event->yValue;
     const auto result = original(handler, event);
     const auto outgoing = GetLastError();
-    char line[184]{};
-    std::snprintf(line, sizeof(line),
-                  "Lock stick tick=%llu device=%u id=%u x=%+.3f y=%+.3f used=%u pick=%+.3f lock=%+.3f\n",
-                  tick, device, id, x, y, unsigned(result), before.pickAngle, before.lockAngle);
+    char line[440]{};
+    if (lockMechanicsDiagnostics && before.initialized) {
+        std::snprintf(line, sizeof(line),
+                      "Lock mechanics tick=%llu device=%u id=%u x=%+.3f y=%+.3f used=%u paused=%u "
+                      "pick=%+.3f lock=%+.3f limit=%.3f sweet=%+.3f width=%.3f partial=%.3f "
+                      "breakSeconds=%.4f broken=%u tension=%u\n",
+                      tick, device, id, x, y, unsigned(result), flags & 1, before.pickAngle, before.lockAngle,
+                      mechanics.limit, mechanics.sweetSpot, mechanics.fullWidth, mechanics.partialWidth,
+                      mechanics.breakSeconds, mechanics.broken, mechanics.tension);
+    } else {
+        std::snprintf(line, sizeof(line),
+                      "Lock stick tick=%llu device=%u id=%u x=%+.3f y=%+.3f used=%u pick=%+.3f lock=%+.3f\n",
+                      tick, device, id, x, y, unsigned(result), before.pickAngle, before.lockAngle);
+    }
     record(line);
     SetLastError(outgoing);
     return result;
@@ -793,6 +1038,15 @@ bool observeLockInput(RE::MenuEventHandler* handler, RE::ThumbstickEvent* event)
 
 std::atomic<bool> controllerPriorityInstalled{};
 std::atomic<std::uint64_t> controllerFocus{};
+constexpr char tradeQueueBusy[] = "queue-not-idle";
+
+bool isTradeMenu(const Target& target) noexcept {
+    return &target == &barter ||
+           (&target == &container && *reinterpret_cast<const std::uint32_t*>(image + containerMode) == 3);
+}
+
+void traceTradeState(const RE::UI& ui, const char* menu, const char* phase, Target* trade,
+                     const RE::IMenu* advancing = nullptr);
 
 class StickTraceMenus final : public RE::BSTEventSink<RE::MenuOpenCloseEvent> {
 public:
@@ -803,6 +1057,13 @@ public:
             if (event->opening && !std::strcmp(name, book.name) &&
                 active.load(std::memory_order_acquire) && bookAdvanceTraceInstalled)
                 markBookPauseStart(source);
+            if (closeTradeDialogue && !std::strcmp(name, "Dialogue Menu") &&
+                source == static_cast<EventSource*>(registeredUi) && lockedUi(GetCurrentThreadId()) == registeredUi) {
+                container.pendingTradeClose = {};
+                barter.pendingTradeClose = {};
+            }
+            if (tradeStateDiagnostics) observeTradeEvent(name, event->opening, source);
+            if (event->opening && (closeTradeDialogue || tradeCloseDiagnostics)) onTradeOpened(name, source);
             if (!std::strcmp(name, journal.name)) bit = 1;
             if (!std::strcmp(name, inventory.name)) bit = 2;
             if (!std::strcmp(name, container.name)) bit = 4;
@@ -831,7 +1092,132 @@ public:
     std::atomic<unsigned> open{};
     std::atomic<bool> trace{};
 
+    static void retryTradeClose(Target& target, const RE::UI& ui, const RE::IMenu* menu) {
+        auto& pending = target.pendingTradeClose;
+        if (!pending.ready(reinterpret_cast<std::uintptr_t>(menu), GetTickCount64())) return;
+        std::uintptr_t refusedHandler{};
+        const auto* reason = requestTradeDialogueClose(target, ui, refusedHandler, true);
+        if (reason == tradeQueueBusy) return;
+        pending = {};
+        reportTradeCloseRefusal(target, reason, refusedHandler);
+    }
+
 private:
+    static void observeTradeEvent(const char* name, bool opening, EventSource* source) {
+        auto* target = !std::strcmp(name, barter.name) ? &barter :
+                       !std::strcmp(name, container.name) ? &container : nullptr;
+        const bool dialogue = !std::strcmp(name, "Dialogue Menu");
+        if ((!target && !dialogue) || !active.load(std::memory_order_acquire) ||
+            source != static_cast<EventSource*>(registeredUi)) return;
+        const auto* ui = lockedUi(GetCurrentThreadId());
+        if (!ui || ui != registeredUi) return;
+        if (target) {
+            auto previous = target->tradeTrace.opening;
+            if (previous) tradeInputOpening.compare_exchange_strong(previous, 0);
+            target->tradeTrace = {};
+        }
+        if (target && !isTradeMenu(*target)) return;
+        static unsigned events{};
+        if (events >= 64) return;
+        ++events;
+        if (target && opening) {
+            const unsigned id = 2 * events + unsigned(target == &barter);
+            target->tradeTrace.begin(id);
+            tradeInputOpening.store(id, std::memory_order_release);
+        }
+        traceTradeState(*ui, name, opening ? "open-event" : "close-event", target);
+    }
+
+    static void onTradeOpened(const char* name, EventSource* source) {
+        auto* target = !std::strcmp(name, container.name) ? &container :
+                             !std::strcmp(name, barter.name) ? &barter : nullptr;
+        if (!target || !active.load(std::memory_order_acquire) ||
+            !(target == &container ? configuredMenus.followerGear : configuredMenus.barter)) return;
+
+        std::uintptr_t refusedHandler{};
+        const auto* ui = lockedUi(GetCurrentThreadId());
+        const auto* reason = source != static_cast<EventSource*>(registeredUi) ? "event-source" :
+            (!ui || ui != registeredUi) ? "ui-locks" : requestTradeDialogueClose(*target, *ui, refusedHandler, false);
+        reportTradeCloseRefusal(*target, reason, refusedHandler);
+    }
+
+    static void reportTradeCloseRefusal(const Target& target, const char* reason, std::uintptr_t refusedHandler) {
+        if (!reason || !tradeCloseDiagnostics) return;
+        static std::atomic<unsigned> skipped{};
+        if (skipped.fetch_add(1, std::memory_order_relaxed) < 32) {
+            char owner[280]{};
+            if (refusedHandler)
+                describeOwner(owner, sizeof(owner), reinterpret_cast<const void*>(refusedHandler));
+            char line[448]{};
+            std::snprintf(line, sizeof(line), "Trade dialogue close menu=%s refused=%s%s%s\n",
+                          target.name, reason, *owner ? " handler=" : "", owner);
+            record(line);
+        }
+    }
+
+    static const char* requestTradeDialogueClose(Target& target, const RE::UI& ui,
+                                                std::uintptr_t& refusedHandler, bool retry) {
+        const bool tradeMode = &target == &barter ||
+            *reinterpret_cast<const std::uint32_t*>(image + containerMode) == 3;
+        if (!closeTradeDialogue) return tradeMode ? "startup-contract" : nullptr;
+        if (!ownsCloseCall()) return "close-dispatch-owner";
+        const bool owned = &target == &container ?
+            followerOpeningIdentity && followerOpeningIdentity == container.openedIdentity && ownsTarget<container>() :
+            barter.openedIdentity && ownsTarget<barter>();
+        if (!owned) return tradeMode ? "trade-owner" : nullptr;
+        const auto* trade = focusedMenu(ui);
+        if (!trade || reinterpret_cast<std::uintptr_t>(trade) != target.openedIdentity) return "trade-focus";
+
+        const RE::BSFixedString dialogueName("Dialogue Menu");
+        const auto found = ui.menuMap.find(dialogueName);
+        if (found == ui.menuMap.end() || !found->second.menu ||
+            !found->second.menu->menuFlags.all(RE::IMenu::Flag::kOnStack)) return "dialogue-not-open";
+        const auto* dialogue = found->second.menu.get();
+        if (traceRead<std::uintptr_t>(dialogue, 0) != image + dialogueVtable) return "dialogue-class";
+        const auto chain = qualifyTradeDialogueChain(tradeDialogueSlot(), image + dialogueProcess,
+                                                     tradeDialogueWrappers);
+        if (!chain.complete) {
+            refusedHandler = chain.stoppedAt;
+            return "dialogue-handler";
+        }
+        if (const auto* reason = tradeCloseContractFailure()) return reason;
+
+        const auto handle = distanceTarget(target);
+        const auto* topics = RE::MenuTopicManager::GetSingleton();
+        if (!handle) return "trade-handle";
+        if (!topics) return "topic-manager";
+        if (!topics->menuOpen) return "topic-menu-closed";
+        if (topics->speaker.native_handle() != handle) return "speaker-mismatch";
+        auto& pending = target.pendingTradeClose;
+        const auto dialogueIdentity = reinterpret_cast<std::uintptr_t>(dialogue);
+        if (retry && !pending.sameContext(target.openedIdentity, dialogueIdentity, handle)) return "trade-context-changed";
+        if (topics->closeInProgress) return "close-in-progress";
+        if (topics->shutMenu) return "dialogue-shutting";
+
+        // Queue the stock close after the native trade insertion.
+        auto* queue = RE::UIMessageQueue::GetSingleton();
+        if (!queue) return "queue-missing";
+        if (!recognizedQueue(*queue)) return "queue-handler";
+        if (!queueEmpty(*queue)) {
+            if (retry || !target.advanceInstalled) return tradeQueueBusy;
+            const auto now = GetTickCount64();
+            pending = {target.openedIdentity, dialogueIdentity, handle, now + 1000, now};
+            if (tradeCloseDiagnostics) record("Trade dialogue close waiting for the idle UI queue\n");
+            return nullptr;
+        }
+        // Consume the request before submission so callbacks cannot replay it.
+        pending = {};
+        queue->AddMessage(dialogueName, RE::UI_MESSAGE_TYPE::kHide, nullptr);
+        record(&target == &container ? "Queued dialogue close for verified follower trade\n"
+                                     : "Queued dialogue close for verified merchant barter\n");
+        if (tradeCloseDiagnostics && chain.depth) {
+            char line[96]{};
+            std::snprintf(line, sizeof(line), "Trade dialogue close qualified %u forwarding handlers\n", chain.depth);
+            record(line);
+        }
+        return nullptr;
+    }
+
     static unsigned installedInputContext() noexcept {
         constexpr unsigned unavailable = ~0u;
         if (!followerContextVerified) return unavailable;
@@ -926,6 +1312,80 @@ public:
         return nullptr;
     }
 };
+
+// The scene graph can change outside the UI lock. Copy the matrix and recheck
+// the slot without retaining the node or calling any of its virtual functions.
+double tradeNodeYaw(const void* slot) noexcept {
+    constexpr auto missing = std::numeric_limits<double>::quiet_NaN();
+    const auto process = GetCurrentProcess();
+    std::uintptr_t node{}, current{};
+    RE::NiMatrix3 rotation;
+    if (!slot || !ReadProcessMemory(process, slot, &node, sizeof(node), nullptr) || !node ||
+        !ReadProcessMemory(process, reinterpret_cast<const void*>(node + offsetof(RE::NiAVObject, world)),
+                           &rotation, sizeof(rotation), nullptr) ||
+        !ReadProcessMemory(process, slot, &current, sizeof(current), nullptr) || node != current)
+        return missing;
+    const double x = rotation.entry[0][1], y = rotation.entry[1][1];
+    if (!std::isfinite(x) || !std::isfinite(y) || x * x + y * y < 0.0001) return missing;
+    return std::atan2(x, y) * 57.29577951308232;
+}
+
+void traceTradeView(const Target& trade, const RE::IMenu& menu, std::uint64_t tick, int focused) {
+    const auto number = [&](const char* path) {
+        RE::GFxValue value;
+        return menu.uiMovie && menu.uiMovie->GetVariable(&value, path) && value.IsNumber()
+            ? value.GetNumber() : std::numeric_limits<double>::quiet_NaN();
+    };
+    const auto listState = number("_root.Menu_mc.inventoryLists.currentState");
+    const auto index = number("_root.Menu_mc.inventoryLists.itemList.selectedIndex");
+    const auto segment = number("_root.Menu_mc.inventoryLists.categoryList.activeSegment");
+    const auto* player = RE::PlayerCharacter::GetSingleton();
+    const auto* nodes = player ? player->GetVRNodeData() : nullptr;
+    char line[320]{};
+    std::snprintf(line, sizeof(line),
+                  "Trade view tick=%llu menu=%s opening=%u focus=%d listState=%g index=%g segment=%g "
+                  "hmdYaw=%.1f uiYaw=%.1f quadYaw=%.1f dialogueYaw=%.1f\n",
+                  tick, trade.name, trade.tradeTrace.opening, focused, listState, index, segment,
+                  tradeNodeYaw(nodes ? &nodes->HmdNode : nullptr), tradeNodeYaw(nodes ? &nodes->uiNode : nullptr),
+                  tradeNodeYaw(nodes ? &nodes->InWorldUIQuadGeo : nullptr),
+                  tradeNodeYaw(nodes ? &nodes->DialogueUINode : nullptr));
+    record(line);
+}
+
+void traceTradeState(const RE::UI& ui, const char* menu, const char* phase, Target* trade, const RE::IMenu* advancing) {
+    constexpr auto dialogueInputSuppressed = 0x3011a4e;
+    const auto found = ui.menuMap.find(RE::BSFixedString("Dialogue Menu"));
+    const auto* dialogue = found == ui.menuMap.end() ? nullptr : found->second.menu.get();
+    const auto* topics = RE::MenuTopicManager::GetSingleton();
+    const auto tick = GetTickCount64();
+    TradeSample sample{};
+    sample.pauses = ui.numPausesGame;
+    sample.flags = dialogue ? dialogue->menuFlags.underlying() : 0;
+    sample.inputSuppressed = *reinterpret_cast<const unsigned char*>(image + dialogueInputSuppressed);
+    sample.topicOpen = unsigned(topics && topics->menuOpen);
+    sample.speaker = topics ? topics->speaker.native_handle() : 0;
+    sample.target = trade ? distanceTarget(*trade) : 0;
+    sample.followerRemap = unsigned(followerTradeOwnsContext.load(std::memory_order_relaxed));
+    const bool stacked = dialogue && dialogue->menuFlags.all(RE::IMenu::Flag::kOnStack);
+    if (advancing && trade) {
+        // Only query Scaleform in the verified movie phase, never in the event sink.
+        if (stacked && traceRead<std::uintptr_t>(dialogue, 0) == image + dialogueVtable && dialogue->uiMovie)
+            sample.movieVisible = int(dialogue->uiMovie->GetVisible());
+        sample.tradeFocused = int(StickTraceMenus::focusedMenu(ui) == advancing);
+        if (trade->tradeTrace.sampleView(tick)) traceTradeView(*trade, *advancing, tick, sample.tradeFocused);
+        if (!trade->tradeTrace.observe(sample, tick)) return;
+    }
+    char line[420]{};
+    std::snprintf(line, sizeof(line),
+                  "Trade state tick=%llu menu=%s phase=%s pauses=%u dialogueStack=%u "
+                  "dialogueFlags=%x inputSuppressed=%u topicOpen=%u followerRemap=%u "
+                  "movieVisible=%d tradeFocused=%d speaker=%x target=%x\n",
+                  tick, menu, phase, sample.pauses, unsigned(stacked), sample.flags, sample.inputSuppressed,
+                  sample.topicOpen, sample.followerRemap, sample.movieVisible, sample.tradeFocused,
+                  sample.speaker, sample.target);
+    record(line);
+    if (advancing && trade && !trade->tradeTrace.remaining) record("Trade trace sample limit reached\n");
+}
 
 StickTraceMenus stickTraceMenus;
 using PlayerStick = void (*)(RE::PlayerInputHandler*, RE::ThumbstickEvent*, RE::PlayerControlsData*);
@@ -1070,58 +1530,95 @@ bool qualifyDialogueTradeRouting(MenuInput observed) noexcept {
     return true;
 }
 
-struct FollowerInputSample {
+struct TradeInputSample {
     const InputEvent* event{};
     RE::INPUT_EVENT_TYPE type{};
     unsigned device{}, id{};
+    float x{}, y{};
     char before[28]{};
 };
 
-using FollowerInputSamples = std::array<FollowerInputSample, 2>;
+int tradeDirection() noexcept {
+    return tradeDirectionVerified ? *reinterpret_cast<const volatile int*>(image + 0x3013aa4) : -1;
+}
 
-FollowerInputSamples sampleFollowerInput(const InputEvent* head, FollowerInputState state,
-                                         std::uint64_t now) noexcept {
-    FollowerInputSamples samples{};
-    static std::array<std::array<TraceCadence, 2>, 2> cadence{};
+struct TradeInputBatch {
+    std::array<TradeInputSample, 3> samples{};  // Fresh button, left stick, right stick.
+    unsigned opening{};
+    std::uint64_t tick{};
+    int direction{-1};
+};
+
+TradeInputBatch sampleTradeInput(const InputEvent* head, FollowerInputState state,
+                                std::uint64_t now, unsigned opening) noexcept {
+    TradeInputBatch batch{};
+    batch.opening = opening;
+    batch.tick = now;
+    // Keep the legacy follower trace when only the input hooks qualified.
+    static std::array<std::array<TraceCadence, 3>, 3> cadence{};
+    const unsigned kind = (opening & 1) ? 2u : unsigned(state == FollowerInputState::dialogueAndTrade);
     unsigned remaining = 32;
     for (auto* event = head; event && remaining--; event = event->next) {
         const auto device = static_cast<unsigned>(event->GetDevice());
         const auto type = event->GetEventType();
         const bool button = type == RE::INPUT_EVENT_TYPE::kButton;
         if (!controllerDevice(device) || (!button && type != RE::INPUT_EVENT_TYPE::kThumbstick)) continue;
-        auto& sample = samples[button ? 0 : 1];
+        const auto* identity = event->AsIDEvent();
+        if (!identity) continue;
+        const auto id = identity->GetIDCode();
+        unsigned slot = 0;
+        if (!button) {
+            if (id == RE::ThumbstickEvent::InputTypes::kLeftThumbstick) slot = 1;
+            else if (id == RE::ThumbstickEvent::InputTypes::kRightThumbstick) slot = 2;
+            else continue;
+        }
+        auto& sample = batch.samples[slot];
         if (sample.event) continue;
+        float x{}, y{};
         if (button) {
             if (!(traceRead<float>(event, 0x30) > 0) || traceRead<float>(event, 0x34) != 0) continue;
         } else {
             const auto* stick = static_cast<const RE::ThumbstickEvent*>(event);
-            if (std::max(std::abs(stick->xValue), std::abs(stick->yValue)) < 0.3f) continue;
+            x = stick->xValue;
+            y = stick->yValue;
+            if (std::max(std::abs(x), std::abs(y)) < 0.3f) continue;
         }
-        const auto* identity = event->AsIDEvent();
-        if (!identity || !cadence[state == FollowerInputState::dialogueAndTrade][button].take(now, 300, 8)) continue;
-        sample = {event, type, device, identity->GetIDCode(), {}};
+        if (!cadence[kind][slot].take(now, 300, 16)) continue;
+        sample = {event, type, device, id, x, y, {}};
         std::snprintf(sample.before, sizeof(sample.before), "%.27s", identity->userEvent.c_str());
     }
-    return samples;
+    if (opening && (batch.samples[1].event || batch.samples[2].event)) batch.direction = tradeDirection();
+    return batch;
 }
 
-void recordFollowerInput(const FollowerInputSamples& samples, const InputEvent* head,
-                         FollowerInputState state, bool menuOwnsInput) noexcept {
-    for (const auto& sample : samples) {
+void recordTradeInput(const TradeInputBatch& batch, const InputEvent* head,
+                      FollowerInputState state, bool menuOwnsInput, const char* route) noexcept {
+    const auto direction = batch.direction == -1 ? -1 : tradeDirection();
+    const auto exitOpening = tradeInputOpening.load(std::memory_order_acquire);
+    for (const auto& sample : batch.samples) {
         if (!sample.event) continue;
         const char* after = "<not retained>";
+        float x = std::numeric_limits<float>::quiet_NaN(), y = x;
         unsigned remaining = 32;
         for (auto* event = head; event && remaining--; event = event->next) {
             if (event != sample.event || event->GetEventType() != sample.type ||
                 static_cast<unsigned>(event->GetDevice()) != sample.device) continue;
             const auto* identity = event->AsIDEvent();
-            if (identity && identity->GetIDCode() == sample.id) after = identity->userEvent.c_str();
+            if (!identity || identity->GetIDCode() != sample.id) break;
+            after = identity->userEvent.c_str();
+            if (sample.type == RE::INPUT_EVENT_TYPE::kThumbstick) {
+                x = static_cast<const RE::ThumbstickEvent*>(event)->xValue;
+                y = static_cast<const RE::ThumbstickEvent*>(event)->yValue;
+            }
             break;
         }
-        char line[176]{};
-        std::snprintf(line, sizeof(line), "Follower input state=%u focus=%u type=%u device=%u id=%u action=\"%.27s\"->\"%.27s\"\n",
-                      unsigned(state), unsigned(menuOwnsInput), unsigned(sample.type), sample.device,
-                      sample.id, sample.before, after);
+        char line[420]{};
+        std::snprintf(line, sizeof(line),
+                      "%s input state=%u focus=%u type=%u device=%u id=%u action=\"%.27s\"->\"%.27s\" "
+                      "tick=%llu opening=%u exitOpening=%u route=%s axes=%.3f,%.3f->%.3f,%.3f direction=%d->%d\n",
+                      (batch.opening & 1) ? "Merchant" : "Follower", unsigned(state), unsigned(menuOwnsInput),
+                      unsigned(sample.type), sample.device, sample.id, sample.before, after, batch.tick,
+                      batch.opening, exitOpening, route, sample.x, sample.y, x, y, batch.direction, direction);
         record(line);
     }
 }
@@ -1136,19 +1633,23 @@ RE::BSEventNotifyControl deliverMenuInput(void* controls, InputEvent* const* eve
     // The listener can close the menu before PlayerControls runs. Keep ownership
     // through the stock poll's queue reset, including when another listener stops delivery.
     menuOwnedInputPoll |= hasMenuFocus(entryFocus);
-    FollowerInputSamples samples{};
-    if (events && followerState != FollowerInputState::closed) {
+    const unsigned opening = tradeStateDiagnostics ? tradeInputOpening.load(std::memory_order_acquire) : 0;
+    const bool trace = events && (opening || followerState != FollowerInputState::closed);
+    TradeInputBatch batch{};
+    if (trace) {
         const auto incoming = GetLastError();
-        samples = sampleFollowerInput(*events, followerState, GetTickCount64());
+        batch = sampleTradeInput(*events, followerState, GetTickCount64(), opening);
         SetLastError(incoming);
     }
-    const auto route = followerRouteApplies(events, entryFocus)
-        ? reinterpret_cast<MenuInput>(image + menuInputNative) : original;
+    const bool bypass = followerRouteApplies(events, entryFocus);
+    const auto stock = reinterpret_cast<MenuInput>(image + menuInputNative);
+    const auto route = bypass ? stock : original;
     const auto result = route(controls, events, source);
     menuOwnedInputPoll |= menuOwnsBatch(entryFocus, controllerFocus.load(std::memory_order_acquire));
-    if (events && followerState != FollowerInputState::closed) {
+    if (trace) {
         const auto outgoing = GetLastError();
-        recordFollowerInput(samples, *events, followerState, menuOwnedInputPoll);
+        recordTradeInput(batch, *events, followerState, menuOwnedInputPoll,
+                         bypass ? "bypass" : original == stock ? "stock" : "chain");
         SetLastError(outgoing);
     }
     if (events && menuOwnedInputPoll) {
@@ -1583,15 +2084,73 @@ const RE::UI* idleMovieUi(DWORD thread) noexcept {
     return lock[0] == thread && lock[1] == 1 ? reinterpret_cast<const RE::UI*>(ui) : nullptr;
 }
 
-bool queueEmpty(RE::UIMessageQueue& queue) noexcept;
-bool recognizedQueue(const RE::UIMessageQueue& queue) noexcept;
-
 bool currentPausedOpening(const RE::UI& ui, const RE::IMenu* menu, const Target& target,
                           std::uintptr_t identity) noexcept {
     return ui.numPausesGame == 1 && identity == reinterpret_cast<std::uintptr_t>(menu) &&
            !target.openedIdentity && traceRead<std::uintptr_t>(menu, 0) == image + target.vtable &&
            menu->menuFlags.all(RE::IMenu::Flag::kOnStack, RE::IMenu::Flag::kPausesGame) && !offStack(ui, menu);
 }
+
+void evaluateLockRotation(RE::NiControllerSequence* sequence, float time, bool writePose) {
+    // Lockpicking sets the sequence phase from the cylinder angle. A positive
+    // world clock would advance it again and overwrite that pose between inputs.
+    if (sequence && sequence == lockRotationSequence.load(std::memory_order_acquire) &&
+        writePose && time > 0.0f && std::isfinite(time) && sequence->Animating())
+        time = 0.0f;
+    using Evaluate = void (*)(RE::NiControllerSequence*, float, bool);
+    reinterpret_cast<Evaluate>(image + lockRotationEvaluator)(sequence, time, writePose);
+}
+
+bool prepareLockRotation(const RE::LockpickingMenu& menu) noexcept {
+    const auto& lock = menu.GetRuntimeData();
+    auto* sequence = lock.lockRotate;
+    if (!sequence || !lock.lockController ||
+        traceRead<std::uintptr_t>(sequence, 0) != image + lockRotationSequenceVtable ||
+        sequence->owner != lock.lockController) {
+        record("Lockpicking rotation sequence differs; stock pause retained\n");
+        return false;
+    }
+    const auto site = image + lockRotationWord;
+    if (!lockRotationPatch) {
+        // Install on the first initialized opening, after startup and loading.
+        if (!matchesTraceRanges(lockRotationRanges, "Lockpicking rotation contract differs")) return false;
+        static_assert(lockRotationWord % 8 == 0);
+        InputWord stock{};
+        std::copy_n(traceCoded06f10 + (lockRotationWord - 0xd06f10), stock.size(), stock.begin());
+        auto replacement = stock;
+        try {
+            constexpr std::array<unsigned char, 0> arguments{};
+            if (!prepareInputCall(replacement, site, 3, arguments, &evaluateLockRotation)) {
+                record("Lockpicking rotation trampoline unavailable; stock pause retained\n");
+                return false;
+            }
+        } catch (...) {
+            record("Lockpicking rotation trampoline allocation failed; stock pause retained\n");
+            return false;
+        }
+        const auto patched = std::bit_cast<std::uint64_t>(replacement);
+        if (!exchangeCloseCall(reinterpret_cast<void*>(site), std::bit_cast<std::uint64_t>(stock), patched)) {
+            record("Lockpicking rotation call could not be installed; stock pause retained\n");
+            return false;
+        }
+        lockRotationPatch = patched;
+        record("Lockpicking rotation clock correction installed\n");
+    } else if (!rangeMatches(site, reinterpret_cast<const unsigned char*>(&lockRotationPatch),
+                             sizeof(lockRotationPatch))) {
+        record("Lockpicking rotation call changed; stock pause retained\n");
+        return false;
+    }
+    // Hold one reference until native removal so a recycled address cannot
+    // match the published pointer. The evaluator itself owns its input's lifetime.
+    sequence->IncRefCount();
+    if (auto* previous = lockRotationSequence.exchange(sequence, std::memory_order_acq_rel))
+        previous->DecRefCount();
+    return true;
+}
+
+template<Target& target>
+void releaseReadyMenu(RE::IMenu* menu, const RE::BSFixedString& name, const RE::UI* ui,
+                      std::uintptr_t identity, DWORD thread) noexcept;
 
 template<Target& target>
 void releaseInitializedPause(RE::IMenu* menu, RE::UIMessage& message, RE::UI_MESSAGE_RESULTS result) noexcept {
@@ -1612,6 +2171,18 @@ void releaseInitializedPause(RE::IMenu* menu, RE::UIMessage& message, RE::UI_MES
         }
     }
     if (result != RE::UI_MESSAGE_RESULTS::kHandled) return;
+    if constexpr (&target == &lockpicking) {
+        // A stacked Update can finish while the placement frame is pending.
+        // The joined main thread will recheck this exact opening before release.
+        if (lockUpdateOpening.load(std::memory_order_acquire) == identity) return;
+    }
+    releaseReadyMenu<target>(menu, message.menu, ui, identity, thread);
+}
+
+// Both callers hold the native UI locks and verified the paused opening.
+template<Target& target>
+void releaseReadyMenu(RE::IMenu* menu, const RE::BSFixedString& name, const RE::UI* ui,
+                      std::uintptr_t identity, DWORD thread) noexcept {
     const auto flags = menu->menuFlags.underlying();
     const bool ready = [&] {
         if constexpr (&target == &book)
@@ -1624,11 +2195,14 @@ void releaseInitializedPause(RE::IMenu* menu, RE::UIMessage& message, RE::UI_MES
             return lockCanRelease(flags, ui->numPausesGame, onNativeMainThread(thread), initialized);
         }
     }();
-    const auto& name = message.menu;
     if (!ready || std::strcmp(name.c_str(), target.name) != 0) return;
     const auto found = ui->menuMap.find(name);
     if (found == ui->menuMap.end() || found->second.menu.get() != menu ||
         !rangeMatches(image + nativePauseSetter, traceCodef1bf80, sizeof(traceCodef1bf80))) return;
+    if constexpr (&target == &lockpicking) {
+        if (!prepareLockRotation(*static_cast<const RE::LockpickingMenu*>(menu))) return;
+        if (lockMechanicsDiagnostics) traceLockModels(menu, true, GetTickCount64());
+    }
 
     // Native bookkeeping emits MenuModeChange. Publish ownership first so a
     // reentrant close can restore the cached flag through the close bridge.
@@ -1637,6 +2211,7 @@ void releaseInitializedPause(RE::IMenu* menu, RE::UIMessage& message, RE::UI_MES
     reinterpret_cast<SetPause>(image + nativePauseSetter)(registeredUi, name, false);
     if (target.openedIdentity == identity) {
         if (menu->menuFlags.all(RE::IMenu::Flag::kPausesGame)) {
+            if constexpr (&target == &lockpicking) clearLockRotation();
             target.openedIdentity = 0;
             return;
         }
@@ -1728,17 +2303,212 @@ private:
     RE::BSSpinLock* uiLock_{};
 };
 
+constexpr char journalMoviePath[] = "Interface/quest_journal.swf";
+constexpr char journalClipPath[] = "_root.QuestJournalFader.Menu_mc";
+
+// Only this inspected SkyUI VR movie routes every visible tab transition
+// through SwitchPageToFront before its protected page's startPage.
+bool qualifiedJournalMovieResource() {
+    RE::BSResourceNiBinaryStream stream(journalMoviePath);
+    if (!stream.good()) return false;
+    constexpr unsigned size = 571577;
+    constexpr std::uint64_t fingerprint = 0xf8ac5bf8f11685c8ull;
+    std::array<unsigned char, 4096> bytes{};
+    std::uint64_t digest = 14695981039346656037ull;
+    for (unsigned remaining = size; remaining;) {
+        const auto count = std::min(remaining, static_cast<unsigned>(bytes.size()));
+        if (!stream.read(bytes.data(), count)) return false;
+        for (unsigned i = 0; i < count; ++i) digest = (digest ^ bytes[i]) * 1099511628211ull;
+        remaining -= count;
+    }
+    unsigned char extra{};
+    return digest == fingerprint && !stream.get(extra);
+}
+
+RE::IMenu* stackedJournal(const RE::UI& ui, const RE::GFxMovie* movie = nullptr) {
+    const auto* focused = StickTraceMenus::focusedMenu(ui);
+    if (!focused || reinterpret_cast<std::uintptr_t>(focused) != journal.openedIdentity ||
+        traceRead<std::uintptr_t>(focused, 0) != image + journalVtable || !focused->uiMovie ||
+        !ownsCloseCall() || !ownsTarget<journal>() ||
+        !focused->menuFlags.all(RE::IMenu::Flag::kOnStack) ||
+        (movie && focused->uiMovie.get() != movie)) return nullptr;
+    const auto found = ui.menuMap.find(RE::BSFixedString(journal.name));
+    return found != ui.menuMap.end() && found->second.menu.get() == focused ? found->second.menu.get() : nullptr;
+}
+
+bool setJournalPause(RE::IMenu& menu, const RE::UI& ui, bool paused) {
+    const auto movie = menu.uiMovie;
+    const auto identity = reinterpret_cast<std::uintptr_t>(&menu);
+    const RE::GPtr<RE::IMenu> hold(&menu);
+    using Flag = RE::IMenu::Flag;
+    if (menu.menuFlags.all(Flag::kPausesGame) == paused) return true;
+    if ((!paused && ui.numPausesGame != 1) ||
+        !rangeMatches(image + nativePauseSetter, traceCodef1bf80, sizeof(traceCodef1bf80))) return false;
+
+    const RE::BSFixedString name(journal.name);
+    if (!paused) journalUnpausedMovie.store(movie.get(), std::memory_order_release);
+    using SetPause = void (*)(RE::UI*, const RE::BSFixedString&, bool);
+    reinterpret_cast<SetPause>(image + nativePauseSetter)(registeredUi, name, paused);
+    if (journal.openedIdentity != identity) return false;
+    if (menu.menuFlags.all(Flag::kPausesGame) != paused) {
+        if (!paused) journalUnpausedMovie.store(nullptr, std::memory_order_release);
+        return false;
+    }
+    if (paused) {
+        menu.menuFlags.set(Flag::kFreezeFrameBackground);
+        journalUnpausedMovie.store(nullptr, std::memory_order_release);
+        record("Journal restored stock pause before a protected tab\n");
+    } else {
+        menu.menuFlags.reset(Flag::kFreezeFrameBackground);
+        record("Journal released pause for the verified Quests tab\n");
+    }
+    stickTraceMenus.refreshControllerInput(static_cast<EventSource*>(registeredUi));
+    return true;
+}
+
+constexpr char switchPageMember[] = "SwitchPageToFront";
+constexpr char originalSwitchPage[] = "__SoulsVR_SwitchPageToFront";
+constexpr char originalSystemStart[] = "__SoulsVR_SystemStartPage";
+
+template<bool SystemStart>
+class JournalPageTransition final : public RE::GFxFunctionHandler {
+public:
+    void Call(Params& p) override {
+        if (!p.thisPtr) return;
+        const auto opening = journalOpeningSerial.load(std::memory_order_acquire);
+        if (journalUnpausedMovie.load(std::memory_order_acquire) == p.movie) {
+            auto page = JournalPage::system;
+            if constexpr (!SystemStart)
+                page = p.argCount && p.args[0].IsNumber() ? journalPage(p.args[0].GetNumber()) : JournalPage::unknown;
+            if (page != JournalPage::quests) {
+                const auto* ui = lockedUi(GetCurrentThreadId());
+                auto* menu = ui == registeredUi && ui ? stackedJournal(*ui, p.movie) : nullptr;
+                if (!menu || servingThreadState() != 0 || !setJournalPause(*menu, *ui, true)) {
+                    // The inspected AS sets iCurrentTab before the call. Revert
+                    // that assignment so onTabChange cannot start the protected
+                    // page before the verified dispatcher can pause.
+                    bool reverted = true;
+                    if constexpr (!SystemStart)
+                        reverted = p.thisPtr->SetMember("iCurrentTab", RE::GFxValue(0));
+                    AcquireSRWLockExclusive(&journalTabsLock);
+                    if (journalOpeningSerial.load(std::memory_order_relaxed) == opening) {
+                        if (!reverted || page == JournalPage::unknown)
+                            journalKeepPaused.store(true, std::memory_order_release);
+                        else
+                            journalDeferredPage.store(page, std::memory_order_release);
+                    }
+                    ReleaseSRWLockExclusive(&journalTabsLock);
+                    recordJournalPhase(JournalPhase::deferred, "Journal deferred tab change until native pause\n");
+                    return;
+                }
+            }
+        }
+        constexpr auto alias = SystemStart ? originalSystemStart : originalSwitchPage;
+        p.thisPtr->Invoke(alias, p.retVal, p.args, p.argCount);
+    }
+};
+
+template<bool SystemStart>
+bool installJournalMethod(RE::GFxMovie& movie, RE::GFxValue& clip, const char* method,
+                          const char* alias, const char* installed) {
+    RE::GFxValue current, prior, wrapper;
+    if (!clip.GetMember(method, &current) || !current.IsObject()) return false;
+    if (clip.GetMember(installed, &wrapper))
+        return current == wrapper && clip.GetMember(alias, &prior) && prior.IsObject();
+    if (clip.HasMember(alias)) return false;
+
+    // The movie keeps its function object. This handler has no movie references
+    // and is kept for the process lifetime, including cached menu reopenings.
+    static auto* handler = new JournalPageTransition<SystemStart>;
+    movie.CreateFunction(&wrapper, handler);
+    if (!wrapper.IsObject() || !clip.SetMember(alias, current)) return false;
+    if (clip.SetMember(installed, wrapper) && clip.SetMember(method, wrapper) &&
+        clip.GetMember(method, &prior) && prior == wrapper) return true;
+
+    clip.SetMember(method, current);
+    clip.DeleteMember(installed);
+    clip.DeleteMember(alias);
+    return false;
+}
+
+bool qualifyJournalClip(RE::GFxMovieView& movie, RE::GFxValue& clip) {
+    const auto* def = movie.GetMovieDef();
+    const auto* url = def ? def->GetFileURL() : nullptr;
+    if (!url) return false;
+    const std::string_view path(url);
+    const auto file = path.substr(path.find_last_of("/\\") + 1);
+    return _stricmp(file.data(), "quest_journal.swf") == 0 &&
+        movie.GetVariable(&clip, journalClipPath) && clip.IsDisplayObject();
+}
+
+bool journalSystemBusy(RE::GFxValue& page) {
+    for (const auto* field : {"bMenuClosing", "bSavingSettings", "bRemapMode"}) {
+        RE::GFxValue value;
+        if (!page.GetMember(field, &value) || (!value.IsUndefined() && (!value.IsBool() || value.GetBool())))
+            return true;
+    }
+    return false;
+}
+
+bool restoreDeferredJournalPage(RE::GFxValue& clip, JournalPage page) {
+    // Resolve the real AS button first. Let the movie's selection handler do
+    // the same work as an ordinary tab change after its world pause is in place.
+    RE::GFxValue group, button;
+    const RE::GFxValue index(static_cast<int>(page));
+    if (!clip.GetMember("TabButtonGroup", &group) || !group.IsObject() ||
+        !group.Invoke("getButtonAt", &button, &index, 1) || !button.IsDisplayObject()) return false;
+    const std::array args{index, RE::GFxValue(false)};
+    return clip.SetMember("iCurrentTab", index) && clip.Invoke(switchPageMember, nullptr, args) &&
+        group.Invoke("setSelectedButton", nullptr, &button, 1);
+}
+
+bool prepareJournalPage(RE::IMenu& menu, const RE::UI& ui) {
+    const auto movie = menu.uiMovie;
+    RE::GFxValue clip, tab, system;
+    if (!qualifyJournalClip(*movie, clip) || !clip.GetMember("iCurrentTab", &tab) || !tab.IsNumber() ||
+        !movie->GetVariable(&system, "_root.QuestJournalFader.Menu_mc.SystemFader.Page_mc") ||
+        !system.IsDisplayObject()) {
+        setJournalPause(menu, ui, true);
+        return false;
+    }
+
+    if (journalShimMovie != movie.get()) {
+        if (!clip.SetMember("iCurrentTab", tab) ||
+            !installJournalMethod<true>(*movie, system, "startPage", originalSystemStart, "__SoulsVR_SystemShim") ||
+            !installJournalMethod<false>(*movie, clip, switchPageMember, originalSwitchPage, "__SoulsVR_TabShim")) {
+            recordJournalPhase(JournalPhase::shimRefused, "Journal tab transition verification refused; stock pause retained\n");
+            return false;
+        }
+        journalShimMovie = movie.get();
+    }
+
+    if (journalKeepPaused.load(std::memory_order_acquire)) return setJournalPause(menu, ui, true);
+    const auto deferred = journalDeferredPage.exchange(JournalPage::unknown, std::memory_order_acq_rel);
+    if (deferred != JournalPage::unknown) {
+        if (!setJournalPause(menu, ui, true)) {
+            journalDeferredPage.store(deferred, std::memory_order_release);
+            return false;
+        }
+        if (stackedJournal(ui, movie.get()) == &menu && !restoreDeferredJournalPage(clip, deferred))
+            journalKeepPaused.store(true, std::memory_order_release);
+        return false;
+    }
+    const bool paused = !journalCanRunWorld(journalPage(tab.GetNumber()), journalShimMovie == movie.get(),
+                                            journalSystemBusy(system));
+    return setJournalPause(menu, ui, paused);
+}
+
 void deliverJournalTabs() {
     const auto* ui = lockedUi(GetCurrentThreadId());
     if (!ui || ui != registeredUi)
         return recordJournalPhase(JournalPhase::locks, "Journal dispatcher lacks the native UI locks\n");
 
-    const auto* menu = StickTraceMenus::focusedMenu(*ui);
+    auto* menu = stackedJournal(*ui);
+    if (!menu || !prepareJournalPage(*menu, *ui))
+        return recordJournalPhase(JournalPhase::focus, "Journal dispatcher lacks verified tab or input ownership\n");
+
     const auto identity = reinterpret_cast<std::uintptr_t>(menu);
-    if (!menu || ui->numPausesGame != 0 || journal.openedIdentity != identity ||
-        !ownsCloseCall() || !ownsTarget<journal>() || traceRead<std::uintptr_t>(menu, 0) != image + journalVtable ||
-        !menu->uiMovie)
-        return recordJournalPhase(JournalPhase::focus, "Journal dispatcher lacks unpaused Journal input ownership\n");
+    if (journal.openedIdentity != identity) return;
 
     recordJournalPhase(JournalPhase::ready, "Journal reached the native dispatcher delivery phase\n");
     unsigned expired{};
@@ -1859,12 +2629,19 @@ void updateLockpickingOnMain() {
     const auto* focused = StickTraceMenus::focusedMenu(*ui);
     if (focused && focused != menu.get()) return;
 
-    // Use the original native route, which establishes its own allocator
-    // context and checks Main before it loads and initializes both models.
-    // Give an ordinary initialized Update priority and request at most one.
     const auto& native = static_cast<const RE::LockpickingMenu*>(menu.get())->GetRuntimeData();
-    if (!lockCanRequestUpdate(menu->menuFlags.underlying(), ui->numPausesGame, native.init3DElements)) return;
+    const auto action = lockSetup.afterJoin(menu->menuFlags.underlying(), ui->numPausesGame, native.init3DElements);
+    if (action == LockSetupAction::wait) return;
+
+    // Consume the request before either path can reenter the UI.
     lockUpdateOpening.store(0, std::memory_order_release);
+    if (action == LockSetupAction::useNativeSetup) {
+        record("Lockpicking observed native setup after the placement frame\n");
+        releaseReadyMenu<lockpicking>(menu.get(), name, ui, identity, thread);
+        return;
+    }
+
+    // The original handler supplies the allocator context for both models.
     RE::UIMessage message{};
     message.menu = name;
     message.type = RE::UI_MESSAGE_TYPE::kUpdate;
@@ -1962,16 +2739,24 @@ bool recognizedQueue(const RE::UIMessageQueue& queue) noexcept {
 }
 
 template<Target& target>
-void __declspec(noinline) advanceDistance(RE::IMenu* menu, float interval, std::uint32_t currentTime) {
+void __declspec(noinline) advanceItemMenu(RE::IMenu* menu, float interval, std::uint32_t currentTime) {
     const auto caller = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
     reinterpret_cast<Advance>(image + movieAdvance)(menu, interval, currentTime);
     const auto outgoing = GetLastError();
     if (active.load(std::memory_order_acquire) && caller == image + movieAdvanceReturn &&
-        ownsCloseCall() && ownsHideCall() && target.advanceInstalled && ownsProcess(target)) {
+        ownsCloseCall() && target.advanceInstalled) {
         const auto* ui = idleMovieUi(GetCurrentThreadId());
-        if (ui && ui == registeredUi && target.handle && currentDistanceMenu(target, *ui, menu)) {
+        if constexpr (&target == &container || &target == &barter) {
+            if (tradeStateDiagnostics && ui && ui == registeredUi && target.tradeTrace.remaining &&
+                isTradeMenu(target) && menu->menuFlags.all(RE::IMenu::Flag::kOnStack)) {
+                traceTradeState(*ui, target.name, "advance", &target, menu);
+            }
+        }
+        if (ui && ui == registeredUi && ownsProcess(target) && currentDistanceMenu(target, *ui, menu)) {
+            if constexpr (&target == &container || &target == &barter)
+                stickTraceMenus.retryTradeClose(target, *ui, menu);
             const auto now = GetTickCount64();
-            if (now >= target.nextDistanceSample) {
+            if (target.handle && ownsHideCall() && now >= target.nextDistanceSample) {
                 target.nextDistanceSample = now + 200;
                 auto* queue = RE::UIMessageQueue::GetSingleton();
                 if (queue && recognizedQueue(*queue)) {
@@ -1992,17 +2777,17 @@ void __declspec(noinline) advanceDistance(RE::IMenu* menu, float interval, std::
 }
 
 template<Target& target>
-void enableDistance() noexcept {
-    if (!target.installed) return;
+void enableItemAdvance(bool observeStock = false) noexcept {
+    if ((!target.installed && !observeStock) || target.advanceInstalled) return;
     auto& slot = advanceSlot(target);
     auto expected = reinterpret_cast<Advance>(image + movieAdvance);
     DWORD prior{}, ignored{};
     if (!VirtualProtect(&slot, sizeof(slot), PAGE_READWRITE, &prior)) return;
-    const bool published = std::atomic_ref<Advance>(slot).compare_exchange_strong(expected, &advanceDistance<target>);
+    const bool published = std::atomic_ref<Advance>(slot).compare_exchange_strong(expected, &advanceItemMenu<target>);
     const bool restored = VirtualProtect(&slot, sizeof(slot), prior, &ignored) ||
                           VirtualProtect(&slot, sizeof(slot), prior, &ignored);
     target.advanceInstalled = published && restored;
-    if (!target.advanceInstalled) record("Auto-close refused by movie handler ownership or protection\n");
+    if (!target.advanceInstalled) record("Item menu advance refused by movie handler ownership or protection\n");
 }
 
 void installDistance() noexcept {
@@ -2023,11 +2808,238 @@ void installDistance() noexcept {
         record("Auto-close inactive: native Hide relay could not be prepared\n");
         return;
     }
-    enableDistance<container>();
-    enableDistance<barter>();
-    enableDistance<gift>();
+    enableItemAdvance<container>();
+    enableItemAdvance<barter>();
+    enableItemAdvance<gift>();
     if (container.advanceInstalled || barter.advanceInstalled || gift.advanceInstalled)
         record("Enabled distance auto-close on qualified item menus\n");
+}
+
+// The stock CMP ends at 0x8a1be1, one byte into the aligned word.
+// The relay keeps the stock JA decision, then asks only about verified unpaused
+// trade. Its two exits resume the original visibility and restoration paths.
+constexpr std::uintptr_t dialoguePauseWord = 0x8a1be0, dialogueEvent = 0x8a1bc0;
+constexpr std::uintptr_t dialogueSinkVtable = 0x1734530, dialogueSinkOffset = 0x58;
+constexpr std::uintptr_t dialogueStringsGlobal = 0x1f85100;
+constexpr std::uintptr_t dialogueSuppressionBody = 0x8a1bea, dialogueRestoreBody = 0x8a1c4e;
+constexpr std::uintptr_t dialogueRefreshWord = 0x8a28f0, dialogueRefreshResume = 0x8a28f9;
+constexpr std::uintptr_t dialogueInputSuppressionByte = 0x3011a4e;
+using TradeVisibilityRelay = std::array<unsigned char, 65>;
+using TradeRefreshRelay = std::array<unsigned char, 30>;
+std::atomic<bool> nativeTradeArmed{};
+
+TradeVisibilityRelay makeTradeVisibilityRelay(std::uintptr_t predicate, std::uintptr_t strings,
+                                              std::uintptr_t suppress, std::uintptr_t restore) noexcept {
+    TradeVisibilityRelay code{
+        0x77, 0x16,                         // ja suppress (stock pause is nonzero)
+        0x48, 0x8b, 0xd0,                   // mov rdx, rax (UI argument, rcx is the native event sink)
+        0x4c, 0x8b, 0xc7,                   // mov r8, rdi (native menu event)
+        0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, // mov rax, predicate
+        0xff, 0xd0,                         // call rax (native stack already has shadow space)
+        0x84, 0xc0,                         // test al, al
+        0x74, 0x1b,                         // je restore
+        0x48, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, // mov rbx, strings global
+        0x48, 0x8b, 0x1b,                   // mov rbx, [rbx] (displaced native load)
+        0xff, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // jmp native suppression
+        0xff, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0  // jmp native restoration
+    };
+    for (const auto [offset, address] : {std::pair{10, predicate}, {26, strings}, {43, suppress}, {57, restore}})
+        std::memcpy(code.data() + offset, &address, sizeof(address));
+    return code;
+}
+
+TradeRefreshRelay makeTradeRefreshRelay(std::uintptr_t update, std::uintptr_t continuation) noexcept {
+    TradeRefreshRelay code{
+        0x48, 0x8b, 0x4d, 0x70,               // mov rcx, [rbp+0x70] (the saved Dialogue menu)
+        0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, // mov rax, update
+        0xff, 0xd0,                         // call rax (use the native shadow space)
+        0xff, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 // jmp before PopulateDialogueList
+    };
+    std::memcpy(code.data() + 6, &update, sizeof(update));
+    std::memcpy(code.data() + 22, &continuation, sizeof(continuation));
+    return code;
+}
+
+bool __declspec(noinline) dialogueOwnedByTrade(const void* dialogueSink, const RE::UI* ui,
+                                              const RE::MenuOpenCloseEvent* event) noexcept {
+    const auto* eventName = !tradeStateDiagnostics || !event || !event->opening ? nullptr : event->menuName.c_str();
+    const bool logOpening = eventName && (!std::strcmp(eventName, barter.name) ||
+                                         !std::strcmp(eventName, container.name));
+    unsigned speaker{}, targetHandle{}, closing{};
+    const auto result = [&](const char* reason) {
+        static std::atomic<unsigned> logged{};
+        if (logOpening && logged.fetch_add(1, std::memory_order_relaxed) < 24) {
+            const auto previous = GetLastError();
+            char line[256]{};
+            std::snprintf(line, sizeof(line), "Trade visibility menu=%s decision=%s speaker=%x target=%x closing=%u\n",
+                          eventName, reason ? reason : "suppress", speaker, targetHandle, closing);
+            record(line);
+            SetLastError(previous);
+        }
+        return reason == nullptr;
+    };
+    if (!nativeTradeArmed.load(std::memory_order_acquire) || !active.load(std::memory_order_acquire) ||
+        !ui || ui != registeredUi || lockedUi(GetCurrentThreadId()) != ui || !ownsCloseCall())
+        return result("ui-or-dispatch-owner");
+
+    if (logOpening) targetHandle = distanceTarget(!std::strcmp(eventName, barter.name) ? barter : container);
+    const auto* topics = RE::MenuTopicManager::GetSingleton();
+    if (!topics) return result("topic-manager");
+    speaker = topics->speaker.native_handle();
+    if (logOpening) closing = topics->closeInProgress;
+
+    const auto matchesOpening = [](const Target& target, const RE::IMenu* menu) {
+        return target.openedIdentity == reinterpret_cast<std::uintptr_t>(menu) &&
+               !menu->menuFlags.all(RE::IMenu::Flag::kPausesGame) &&
+               traceRead<std::uintptr_t>(menu, 0) == image + target.vtable;
+    };
+    const bool ownedBarter = barter.openedIdentity && ownsTarget<barter>();
+    const bool ownedFollower = followerOpeningIdentity && followerOpeningIdentity == container.openedIdentity &&
+                               isTradeMenu(container) && ownsTarget<container>();
+    if (!ownedBarter && !ownedFollower) return result("trade-show-owner");
+    bool liveDialogue = false, liveTrade = false, matchingSpeaker = false;
+    for (const auto& entry : ui->menuStack) {
+        const auto* menu = entry.get();
+        if (!menu || !menu->menuFlags.all(RE::IMenu::Flag::kOnStack)) continue;
+        if (reinterpret_cast<std::uintptr_t>(menu) + dialogueSinkOffset ==
+                reinterpret_cast<std::uintptr_t>(dialogueSink) &&
+            traceRead<std::uintptr_t>(menu, 0) == image + dialogueVtable &&
+            traceRead<std::uintptr_t>(menu, dialogueSinkOffset) == image + dialogueSinkVtable)
+            liveDialogue = true;
+        const auto* target = ownedBarter && matchesOpening(barter, menu) ? &barter :
+                             ownedFollower && matchesOpening(container, menu) ? &container : nullptr;
+        if (!target) continue;
+        liveTrade = true;
+        matchingSpeaker |= distanceTarget(*target) == speaker;
+    }
+    if (!liveDialogue) return result("dialogue-not-stacked");
+    if (!liveTrade) return result("trade-not-stacked");
+    return result(tradeDialogueRefusal(*topics, speaker, matchingSpeaker));
+}
+
+void __declspec(noinline) refreshDialogueInput(const void* menu) noexcept {
+    auto& suppressed = *reinterpret_cast<volatile unsigned char*>(image + dialogueInputSuppressionByte);
+    if (suppressed && menu && traceRead<std::uintptr_t>(menu, 0) == image + dialogueVtable &&
+        dialogueOwnedByTrade(static_cast<const std::byte*>(menu) + dialogueSinkOffset, registeredUi, nullptr)) {
+        static std::atomic<unsigned> logged{};
+        if (tradeStateDiagnostics && logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+            const auto previous = GetLastError();
+            record("Trade visibility preserved input suppression through topic refresh\n");
+            SetLastError(previous);
+        }
+        return;
+    }
+    // The original refresh clears the input byte before repopulating the list.
+    // Preserve that behavior whenever the active trade no longer owns dialogue.
+    suppressed = 0;
+}
+
+template<class Relay>
+bool prepareTradeJump(InputWord& patch, std::uintptr_t site, std::size_t offset, const Relay& code) {
+    auto& trampoline = SKSE::GetTrampoline();
+    if (trampoline.free_size() < sizeof(Relay)) return false;
+    auto* relay = trampoline.allocate<Relay>();
+    const auto distance = reinterpret_cast<std::intptr_t>(relay) - static_cast<std::intptr_t>(site + offset + 5);
+    if (distance < std::numeric_limits<std::int32_t>::min() ||
+        distance > std::numeric_limits<std::int32_t>::max()) return false;
+    *relay = code;
+    if (!FlushInstructionCache(GetCurrentProcess(), relay, sizeof(*relay))) return false;
+    patch[offset] = 0xe9;
+    const auto relative = static_cast<std::int32_t>(distance);
+    std::memcpy(patch.data() + offset + 1, &relative, sizeof(relative));
+    std::fill(patch.begin() + offset + 5, patch.end(), 0x90);
+    return true;
+}
+
+// This is the BarterMenu query in PlayerCharacter's per-frame placement test.
+constexpr std::uintptr_t tradePlacementWord = 0x6abaa8, nativeIsMenuOpen = 0xf1a3b0;
+using IsMenuOpen = bool (*)(const RE::UI*, const RE::BSFixedString*);
+
+bool __declspec(noinline) keepTradePanelPlaced(const RE::UI* ui, const RE::BSFixedString* name) noexcept {
+    const auto menuOpen = reinterpret_cast<IsMenuOpen>(image + nativeIsMenuOpen);
+    if (menuOpen(ui, name)) return true;
+    if (!nativeTradeArmed.load(std::memory_order_acquire) || !active.load(std::memory_order_acquire) ||
+        ui != registeredUi || !followerOpeningIdentity.load(std::memory_order_acquire) ||
+        !ownsCloseCall() || !ownsTarget<container>() || !isTradeMenu(container) ||
+        !*reinterpret_cast<const volatile unsigned char*>(image + dialogueInputSuppressionByte))
+        return false;
+
+    // Leave the actual stack and placement state to the engine. The caller
+    // preserves the initial placement and skips only its dialogue-driven refresh.
+    const auto* names = *reinterpret_cast<RE::InterfaceStrings* const*>(image + dialogueStringsGlobal);
+    if (!names || name != &names->barterMenu) return false;
+    const auto outgoing = GetLastError();
+    const bool follower = menuOpen(ui, &names->containerMenu);
+    SetLastError(outgoing);
+    return follower;
+}
+
+bool installFollowerPanelPlacement() noexcept try {
+    if (!matchesTraceRanges(followerPanelPlacementRanges, "Follower panel placement contract differs"))
+        return false;
+    constexpr InputWord original{0x01, 0xe8, 0x02, 0xe9, 0x86, 0, 0x84, 0xc0};
+    auto patched = original;
+    const auto site = image + tradePlacementWord;
+    if (!prepareInputCall(patched, site, 1, std::array<unsigned char, 0>{}, &keepTradePanelPlaced))
+        return false;
+    const auto before = std::bit_cast<std::uint64_t>(original);
+    const auto after = std::bit_cast<std::uint64_t>(patched);
+    if (exchangeCloseCall(reinterpret_cast<void*>(site), before, after)) return true;
+    exchangeCloseCall(reinterpret_cast<void*>(site), after, before);
+    return false;
+} catch (...) {
+    return false;
+}
+
+bool installNativeTradeDialogue() noexcept try {
+    if (!matchesTraceRanges(tradeStateRanges, "Native trade dialogue handler differs") ||
+        !matchesTraceRanges(tradeRenderingRanges, "Native trade dialogue renderer differs") ||
+        !matchesTraceRanges(tradeRefreshRanges, "Native trade topic refresh differs") ||
+        traceRead<std::uintptr_t>(reinterpret_cast<const void*>(image + dialogueSinkVtable), 8) != image + dialogueEvent)
+        return false;
+    constexpr InputWord stockOpen{0x00, 0x76, 0x6b, 0x48, 0x8b, 0x1d, 0x16, 0x35};
+    constexpr InputWord stockRefresh{0x67, 0, 0xc6, 0x05, 0x55, 0xf1, 0x76, 0x02};
+    auto open = stockOpen, refresh = stockRefresh;
+    const auto openSite = image + dialoguePauseWord, refreshSite = image + dialogueRefreshWord;
+    if (!prepareTradeJump(open, openSite, 1, makeTradeVisibilityRelay(
+            reinterpret_cast<std::uintptr_t>(&dialogueOwnedByTrade),
+            image + dialogueStringsGlobal, image + dialogueSuppressionBody, image + dialogueRestoreBody)) ||
+        !prepareTradeJump(refresh, refreshSite, 2, makeTradeRefreshRelay(
+            reinterpret_cast<std::uintptr_t>(&refreshDialogueInput), image + dialogueRefreshResume)))
+        return false;
+    const auto refreshBefore = std::bit_cast<std::uint64_t>(stockRefresh);
+    const auto refreshAfter = std::bit_cast<std::uint64_t>(refresh);
+    if (!exchangeCloseCall(reinterpret_cast<void*>(refreshSite), refreshBefore, refreshAfter)) {
+        exchangeCloseCall(reinterpret_cast<void*>(refreshSite), refreshAfter, refreshBefore);
+        return false;
+    }
+    const auto openBefore = std::bit_cast<std::uint64_t>(stockOpen);
+    const auto openAfter = std::bit_cast<std::uint64_t>(open);
+    if (!exchangeCloseCall(reinterpret_cast<void*>(openSite), openBefore, openAfter)) {
+        exchangeCloseCall(reinterpret_cast<void*>(openSite), openAfter, openBefore);
+        exchangeCloseCall(reinterpret_cast<void*>(refreshSite), refreshAfter, refreshBefore);
+        return false;
+    }
+    nativeTradeArmed.store(true, std::memory_order_release);
+    return true;
+} catch (...) {
+    return false;
+}
+
+void installTradeCloseAdvance() noexcept {
+    if (!closeTradeDialogue && !tradeStateDiagnostics) return;
+    const bool follower = !container.advanceInstalled &&
+                          (tradeStateDiagnostics || (configuredMenus.followerGear && container.installed));
+    const bool merchant = !barter.advanceInstalled &&
+                          (tradeStateDiagnostics || (configuredMenus.barter && barter.installed));
+    if (!follower && !merchant) return;
+    // Use the same native movie phase when distance auto-close is disabled.
+    constexpr Range moviePhase[]{
+        {0xf1b45c, closeCodef1b45c}, {0xf1b68e, closeCodef1b68e}, {movieAdvance, closeCodef2a440}
+    };
+    if (!matchesTraceRanges(moviePhase, "Trade dialogue retry refused by movie phase")) return;
+    if (follower) enableItemAdvance<container>(tradeStateDiagnostics);
+    if (merchant) enableItemAdvance<barter>(tradeStateDiagnostics);
 }
 
 bool expectedImage(std::uintptr_t base) noexcept {
@@ -2126,6 +3138,18 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
     if (diagnose) {
         installProcessTrace<book>(settings.book, matchesTraceRanges(bookTraceRanges), chainForeign);
         installProcessTrace<lockpicking>(settings.lockpicking, lockInitialization, chainForeign);
+        lockMechanicsDiagnostics = matchesTraceRanges(lockMechanicsRanges, "Lock mechanics layout differs");
+        const auto& cylinder = lockCylinderProvenance[0];
+        const auto* live = reinterpret_cast<const unsigned char*>(image + cylinder.rva);
+        const auto diff = std::mismatch(cylinder.bytes.begin(), cylinder.bytes.end(), live);
+        if (diff.first != cylinder.bytes.end()) {
+            char line[170]{};
+            std::snprintf(line, sizeof(line), "Lock cylinder code differs at RVA 0x%llx expected=%02x live=%02x\n",
+                static_cast<unsigned long long>(cylinder.rva + (diff.first - cylinder.bytes.begin())),
+                unsigned(*diff.first), unsigned(*diff.second));
+            record(line);
+        }
+        if (lockMechanicsDiagnostics) record("Lock mechanics field layout verified\n");
         record(publishTrace(lockpickingThumbstickSlot, lockpickingThumbstickCode, &observeLockInput)
                    ? "Lockpicking input trace installed\n" : "Lockpicking input trace refused\n");
     } else if (settings.menuDiagnostics) {
@@ -2147,7 +3171,36 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
     }
     const bool observeJump = diagnose && publishTrace(jumpThumbstickSlot, jumpThumbstickCode, &observePlayerStick<true>);
     const bool observeSneak = diagnose && publishTrace(sneakThumbstickSlot, sneakThumbstickCode, &observePlayerStick<false>);
-    const bool menuSinkInstalled = priority || observeJump || observeSneak;
+    const bool wantsTradeClose = settings.followerGear || settings.barter;
+    const bool wantsLegacyTradeClose = wantsTradeClose && !settings.nativeTradeDialogue;
+    const auto* tradeCloseFailure = wantsLegacyTradeClose ? tradeCloseContractFailure() : nullptr;
+    closeTradeDialogue = wantsLegacyTradeClose && !tradeCloseFailure;
+    if (chainForeign && closeTradeDialogue) {
+        tradeDialogueWrappers = {{
+            {reinterpret_cast<std::uintptr_t>(GetModuleHandleW(L"DialogueMovementEnabler.dll")),
+             dmeDialogueEntry, dmeDialogueOriginal, dmeDialogueCloseRanges},
+            {reinterpret_cast<std::uintptr_t>(GetModuleHandleW(L"InstantlySkipDialogueNG.dll")),
+             0x10f0, 0x9c460, instantSkipDialogueCloseRanges},
+        }};
+    }
+    tradeCloseDiagnostics = diagnose && wantsLegacyTradeClose;
+    tradeStateDiagnostics = diagnose &&
+        matchesTraceRanges(tradeStateRanges, "Trade visibility observation refused");
+    if (tradeStateDiagnostics) {
+        // DirectionHandler reads and writes the same shared direction at RVA 3013AA4.
+        constexpr unsigned char read[] = {0x44,0x8b,0x05,0xba,0xda,0x73,0x02};
+        constexpr unsigned char write[] = {0x89,0x2d,0xfe,0xd9,0x73,0x02};
+        tradeDirectionVerified = rangeMatches(image + 0x8d5fe3, read, sizeof(read)) &&
+                                 rangeMatches(image + 0x8d60a0, write, sizeof(write));
+    }
+    if (tradeCloseDiagnostics) {
+        char line[128]{};
+        std::snprintf(line, sizeof(line), "Trade dialogue close startup contract=%s\n",
+                      tradeCloseFailure ? tradeCloseFailure : "verified");
+        record(line);
+    }
+    const bool menuSinkInstalled = priority || observeJump || observeSneak ||
+                                   closeTradeDialogue || tradeCloseDiagnostics || tradeStateDiagnostics;
     if (menuSinkInstalled) {
         registeredUi->AddEventSink(&stickTraceMenus);
         stickTraceMenus.trace.store(diagnose, std::memory_order_relaxed);
@@ -2274,7 +3327,11 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
     if (settings.journalBrowseExperiment) {
         const bool verified = rangeMatches(image + journalFlags.rva, journalFlags.bytes.data(), journalFlags.bytes.size());
         const bool enabled = onJournalProbeDesktop() && verified && publishIndividual<journal>(false);
-        journalTabHandoff = enabled && journalInputHooks &&
+        const bool movieVerified = enabled && qualifiedJournalMovieResource();
+        if (enabled && !movieVerified)
+            recordJournalPhase(JournalPhase::unsupportedMovie, "Journal movie differs; stock pause retained\n");
+        journalTabHandoff = movieVerified && journalInputHooks &&
+                            rangeMatches(image + nativePauseSetter, traceCodef1bf80, sizeof(traceCodef1bf80)) &&
                             matchesTraceRanges(journalTabRanges, "Journal tab or UI dispatch contract differs") &&
                             matchesTraceRanges(stickOwnershipRanges, "Journal input ownership differs") &&
                             installJournalDrainHandoff();
@@ -2285,6 +3342,15 @@ void install(MenuSettings settings, bool chainForeign) noexcept {
     }
     if (bookAdvanceTraceInstalled && !menuSinkInstalled) registeredUi->AddEventSink(&stickTraceMenus);
     installDistance();
+    installTradeCloseAdvance();
+    if (settings.nativeTradeDialogue && wantsTradeClose) {
+        const bool installed = (container.installed || barter.installed) && installNativeTradeDialogue();
+        record(installed ? "Native trade dialogue visibility installed\n"
+                         : "Native trade dialogue visibility declined; trade uses its existing input route\n");
+        if (installed && settings.followerGear && container.installed)
+            record(installFollowerPanelPlacement() ? "Follower panel placement installed\n"
+                                                   : "Follower panel placement declined\n");
+    }
     const bool installed = std::any_of(targets.begin(), targets.end(), [](auto* target) { return target->installed; });
     active.store(ownsCloseCall() && (paired || installed), std::memory_order_release);
 }

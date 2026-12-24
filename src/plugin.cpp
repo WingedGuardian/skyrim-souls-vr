@@ -107,15 +107,16 @@ Why config(){
             !readSwitch("Pickpocket", true, menus.pickpocket) ||
             !readSwitch("FollowerGear", true, menus.followerGear) ||
             !readSwitch("BookMenu", false, menus.book) ||
+            !readSwitch("LockpickingMenu", false, menus.lockpicking) ||
 #ifdef SOULS_RELEASE_BUILD
             !readSwitch("JournalMenu", false, menus.journalBrowseExperiment) ||
 #else
             !readSwitch("BookDeferredUnpause", false, menus.bookDeferredUnpause) ||
-            !readSwitch("LockpickingMenu", false, menus.lockpicking) ||
             !readSwitch("TrainingMenu", false, menus.training) ||
             !readSwitch("JournalBrowseExperiment", false, menus.journalBrowseExperiment) ||
             !readSwitch("JournalInputTrace", false, menus.journalInputTrace) ||
             !readSwitch("MenuDiagnostics", false, menus.menuDiagnostics) ||
+            !readSwitch("NativeTradeDialogue", false, menus.nativeTradeDialogue) ||
 #endif
             !readSwitch("SuppressJumpAndCrouchInMenus", priorityDefault, legacyStickGuard) ||
             !readSwitch("MenuControllerPriority", legacyStickGuard, menus.menuControllerPriority) ||
@@ -133,6 +134,7 @@ Why config(){
             return Why::configValue;
 #ifdef SOULS_RELEASE_BUILD
         menus.bookDeferredUnpause = menus.book;
+        menus.nativeTradeDialogue = menus.followerGear || menus.barter;
 #endif
         if (!enabled) menus = {};
 #ifdef SOULS_EXPERIMENTAL_INVENTORY
@@ -166,7 +168,10 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Load(const SKSE::LoadInterface*
         const auto object=api->QueryInterface<SKSE::ObjectInterface>(SKSE::LoadInterface::kObject);
         const auto* objects=reinterpret_cast<const SKSE::Impl::SKSEObjectInterface*>(object);
         if(objects && (!objects->GetDelayFunctorManager || !objects->GetObjectRegistry || !objects->GetPersistentObjectStorage))return refuse(Why::interfacePointer);
-        SKSE::Init(api,{.log=false,.trampoline=observeNormalPhase || menus.any(),.trampolineSize=menus.menuControllerPriority ? 192u : 128u});
+        const auto trampolineSize = (menus.menuControllerPriority ? 192u : 128u) +
+            (menus.lockpicking ? 32u : 0u) + (menus.nativeTradeDialogue ? 96u : 0u) +
+            (menus.nativeTradeDialogue && menus.followerGear ? 16u : 0u);
+        SKSE::Init(api,{.log=false,.trampoline=observeNormalPhase || menus.any(),.trampolineSize=trampolineSize});
         if(SKSE::GetMessagingInterface()!=messaging)return refuse(Why::messaging);
         soulsInventory::native::configure(observeNormalPhase);
         soulsInventory::native::configureInventory(inventoryUnpause);

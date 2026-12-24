@@ -1,9 +1,8 @@
 # Skyrim Souls VR
 
-Skyrim Souls VR is an SKSE plugin for **Skyrim VR 1.4.15**. Version 2.2 gives focused
-menus priority over gameplay controller input and adds a switch for unpaused follower
-gear exchange. It retains independent pause switches for the item selector (TweenMenu),
-Inventory, Magic, Favorites, Containers, Barter, Gift, and Pickpocketing.
+Skyrim Souls VR is an SKSE plugin for **Skyrim VR 1.4.15**. Version 3.0 adds unpaused
+lockpicking and improves the transition from dialogue to follower and merchant trade.
+Focused menus keep their controller input. Each supported menu has its own pause switch.
 
 Skyrim VR only. The plugin checks the exact engine bytes it changes before it changes them; on any
 other executable, or when it cannot qualify a handler, it leaves the affected menus
@@ -19,7 +18,9 @@ headset tests confirmed hard stick deflection no longer jumps or crouches in the
 tried and that ordinary follower trade accepts input with dialogue still open.
 Version 2.2 includes unpaused Books and Journal browsing. A headset pass on the development
 build confirmed smooth walking after the shared controller fix and verified Journal tab changes
-and Book pause release in the runtime log. Lockpicking, Training, confirmation boxes, and
+and Book pause release in the runtime log. The 3.0 development build passed headset checks
+for lockpicking and follower trade. The follower panel stayed in place during a head turn,
+and the physical controllers produced navigation input. Training, confirmation boxes, and
 tutorial popups retain their stock pause behavior.
 
 ### SkyUI VR controller gate
@@ -64,7 +65,8 @@ BarterMenu=1
 GiftMenu=1
 Pickpocket=1
 BookMenu=1
-JournalMenu=1
+LockpickingMenu=1
+JournalMenu=0
 ; Keep ordinary follower gear exchange unpaused (0 restores stock pause)
 FollowerGear=1
 ; Keep controller input in the focused menu
@@ -78,8 +80,12 @@ ChainForeignHandlers=1
 ```
 
 For an older INI, `MagicUnpause` is used when `MagicMenu` is absent. An enabled older INI defaults
-the 2.0 menu options to unpaused. When keeping an older INI, add `BookMenu=1` and
-`JournalMenu=1` to use the 2.2 additions. Set a menu switch to `0` for stock behavior. When both selector
+the 2.0 menu options to unpaused. When keeping an older INI, add `BookMenu=1` to enable
+unpaused books. Add `LockpickingMenu=1` to enable unpaused lockpicking when keeping
+an older INI. The distributed INI includes that setting. The distributed INI keeps
+`JournalMenu=0` for normal manual saves. With `JournalMenu=1`, Quests can run unpaused
+on the supported SkyUI VR Journal movie. Stats and System keep the normal pause.
+Set a menu switch to `0` for stock behavior. When both selector
 and Inventory are enabled, their handler installation remains paired. `ContainerMenu` covers ordinary
 looting and container theft. `Pickpocket` controls the separate pickpocket mode. `FollowerGear`
 currently identifies native NPC gear exchanges by the player's teammate flag. Quest scripts can
@@ -95,9 +101,10 @@ its normal manual close. A queued close is canceled if the target changes, the p
 range, or the menu has since reopened. An unsupported native close path leaves auto-close inactive
 and logs the reason. Follower gear sharing uses normal manual close.
 
-Release builds ignore the development-only keys `LockpickingMenu`, `TrainingMenu`,
-`BookDeferredUnpause`, `JournalBrowseExperiment`, `JournalInputTrace` and `MenuDiagnostics`;
-Lockpicking and Training keep their stock pause.
+Release builds configure the verified trade dialogue handoff automatically for the enabled
+trade menus. The development-only keys `TrainingMenu`, `NativeTradeDialogue`,
+`BookDeferredUnpause`, `JournalBrowseExperiment`, `JournalInputTrace` and `MenuDiagnostics`
+are ignored by the release configuration. Training keeps its stock pause.
 
 Values are `0` or `1`. Comments go on their own line: a comment after a value makes the value invalid.
 Any invalid value is refused and the plugin stays inactive rather than guessing; `sksevr.log` then
@@ -145,8 +152,12 @@ original UI command callback, including the recognized SKSEVR wrapper. Buffered
 presses expire after 250 ms or are cleared when Journal closes. If the tab handoff
 cannot install, Journal keeps its stock pause.
 
-Journal tab switching passed headset testing. Settings, MCM, and save/load/quit
-remain unqualified. Set `JournalMenu=0` for the original paused behavior.
+The Journal starts paused, including when it remembers System as the last tab. The tab
+guard lets the verified Quests page resume the world and restores the native pause before
+activating Stats or System. A protected tab change that arrives outside the safe UI phase
+is deferred until that phase can pause the menu. Unrecognized movies keep all tabs paused.
+The manual-save path with selective pausing still needs an in-game check. Set `JournalMenu=0`
+for the original paused behavior throughout.
 
 `MenuDiagnostics=1` enables bounded observation of Book and Lockpicking native Show and Update, signed Lockpicking stick input, and the native jump and crouch stick callbacks while Journal, Inventory, or a Container Menu is open. It also requires `ControllerMenus=1` and defaults off. A Book sample records the native startup state and whether a page texture exists. A Lockpicking sample records the current and expected initialization thread, initialization state, and native pick and lock angles. The traces can run with stock or experimental menu flags and forward the original input and message calls. A jump or crouch latch transition shows native handler state and should be compared with visible gameplay. Use the same DLL and controller settings in both comparisons.
 
@@ -173,11 +184,27 @@ page turns, close and reopen, and how long the initial pause feels both for plac
 books and books opened from Inventory.
 
 The development Lockpicking option keeps the startup pause until the original menu completes setup on the
-game's main thread. If setup is still pending, the verified post-join frame can run
-one ordinary Update for the same paused opening under the native UI locks. With
-foreign chaining enabled, the checks preserve the Engine Fixes angle guard and
+game's main thread. At the first eligible frame join it leaves the menu paused for
+one frame so Skyrim can position it. At the next eligible join it uses completed
+native setup or requests one ordinary Update for the same opening under the native
+UI locks. To check placement, trade with an NPC, close the menu, travel to
+another cell and try the same lock twice. The mechanism should appear in
+front of the player both times. Check the lock face, moving pick, difficulty,
+pick count and button prompts separately from the pause state.
+
+In a headless test at the Markarth jewelry stall, both openings placed the
+mechanism near the player after travel. The camera was level with the case
+edge, which obscured much of the lock. Neither capture showed the prompts.
+Repeat from standing eye height with a clear view before judging visibility.
+Compare the view just before activation with the open menu. A nearby model
+with its visibility flag set can still be hidden behind scenery.
+
+With foreign chaining enabled, the checks preserve the Engine Fixes angle guard and
 recognized ScrapHeap replacement. Both native model handles must be ready before
-the menu releases its own pause through the native UI setter.
+the menu releases its own pause through the native UI setter. On the first initialized
+opening, the build also verifies and installs a correction for the lock cylinder's
+rotation sequence. Only that opening's sequence uses the lock's angle-driven time
+while it writes the pose. Lockpicking keeps its stock pause if the correction is unavailable.
 The native minigame still handles pick positioning, tension, breakage, and success.
 Check that a wrong pick position resists opening and the correct position succeeds.
 The native VR tension axis uses its magnitude. The sign of the pick-position axis
@@ -194,7 +221,89 @@ priority and foreign chaining enabled, the qualified Dialogue Movement Enabler V
 handler yields a controller-only input batch to the vanilla MenuControls listener when
 an unpaused follower trade owns the item context over Dialogue. Ordinary dialogue and
 mixed-device batches still take the installed handler. The log reports whether the
-compatibility route armed. Verify transfer and closing while Dialogue is still open.
+compatibility route armed.
+
+In development builds with `NativeTradeDialogue=0`, when Souls verifies an unpaused follower exchange or
+merchant barter opened with the current speaker, it queues Skyrim's normal dialogue close after
+trade opens. With foreign chaining enabled, Souls can verify the close paths in
+Dialogue Movement Enabler VR and Instantly Skip Dialogue NG. It checks each live
+wrapper and its saved handler until the chain reaches Skyrim's stock handler.
+If the UI queue is busy during opening, the plugin checks again during the same trade's
+native movie update for up to one second. The trade, dialogue and speaker must still
+match before it submits the close. If the live chain or queue cannot be verified,
+dialogue remains available for manual closure. Verify trade stays open and accepts input.
+In a development build with MenuDiagnostics enabled, the controller-menus log identifies the
+first check that refused the close for each of up to 32 observed trade openings.
+
+### Trade and lockpicking comparison
+
+The release configuration and the all-menu development profile both use the native
+trade dialogue handoff. When the dialogue handler and rendering code match, Skyrim uses its normal dialogue
+suppression while a verified unpaused follower trade or merchant barter for the
+current speaker is on the stack. Both types of trade can set `closeInProgress`
+while dialogue still accepts input. They use the same speaker check during that
+handoff. A closed topic, a shutdown request (`shutMenu`), or a different speaker
+prevents suppression. Skyrim handles
+restoration when trade leaves the stack. A topic refresh preserves an already-suppressed dialogue while
+the same trade owns it. Skyrim still refreshes the list, resets ordinary
+dialogue input and handles normal paused menus. The world remains unpaused. The old queued dialogue close is bypassed in
+this handoff. The development INI can switch between the two routes.
+
+While dialogue is open, Skyrim normally requests fresh VR panel placement each
+frame. Merchant barter already has an exception. Version 3.0 extends that
+exception to a verified, unpaused follower exchange while it owns dialogue
+suppression. The engine still places the panel normally on open and handles
+occlusion. If the placement code differs, the log reports that the exception
+was declined and the native placement rule stays in effect.
+
+With development `MenuDiagnostics=1`, `Trade state` records the menu-open and close events
+and the first four qualified movie updates per trade. It then records state changes
+and one sample per second while updates continue, up to 128 samples per trade.
+The trace includes the speaker and trade target, pause count, Dialogue stack flags,
+input suppression and follower remap. During movie updates, `movieVisible` reads
+Scaleform's Dialogue visibility and `tradeFocused` checks menu focus. A value of
+-1 means unavailable. The suppression byte, topic state and movie visibility can
+change independently. Pair them with a frame capture when assessing visible
+overlap. A delayed dialogue timeout does not pass the trade test.
+
+To compare navigation, open a follower exchange and merchant barter through
+dialogue. In the first 20 seconds of each, select a list with several items.
+Move down and up with the left stick, release it, then repeat with the right.
+Turn your head left and right while keeping both sticks neutral. Check whether
+the window stays in place and whether either stick moves the player.
+
+- Match `Follower input` or `Merchant input` to `Trade view` by `opening` and
+  millisecond `tick`. Skip inputs with a zero opening or a different `exitOpening`.
+  Stick samples include signed axes before and after dispatch. The route is
+  `bypass` for the qualified follower override, `stock` for the native listener
+  or `chain` for another listener. Each stick and fresh button presses have
+  separate limits of 16 samples per session for each trade context.
+- `direction` is Skyrim's shared direction before and after a batch. Zero means
+  neutral, 37 through 40 mean left, up, right and down, and -1 means unavailable.
+  Both hands can contribute. Compare one stick at a time with the focused
+  movie's list state, selected index and active segment. An unchanged direction
+  can include repeated scrolling.
+- `Trade view` samples at most five times a second for up to 100 samples per
+  opening. Horizontal angles in degrees describe the headset, UI node, in-world
+  quad and Dialogue node. Compare changes across a turn. The nodes are possible
+  anchors and the headset view decides which window actually moved. Missing
+  values appear as `nan`.
+
+`Lock model` samples the live lock and pick controller targets immediately before
+unpausing and during stick input. Compare the parent, hidden flag, world position
+and scale only for `state=sampled`. These values describe the root nodes. They
+cannot establish whether the headset displayed the child meshes or the UI overlay.
+
+`Lock mechanics` keeps separate bounded samples for positioning and tension. It records
+the native pick and cylinder angles, permitted cylinder turn, sweet-spot center and
+widths, break-time parameter, broken-pick counter and tension. The log reports the
+first difference in the cylinder routine.
+The read-only fields are checked against the native instructions that own their
+layout. Run the same input on a challenging lock using ordinary breakable picks in a protected fixture. Compare
+the paused and unpaused menu at their measured angles, including a wrong angle,
+partial progress, a correct angle, release, breakage and reopening. The all-enabled
+configuration is the development candidate. A temporary paused control can use the
+same DLL with only `LockpickingMenu`, `FollowerGear` and `BarterMenu` disabled.
 
 ## Building
 

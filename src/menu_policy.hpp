@@ -10,7 +10,7 @@ struct MenuSettings {
     bool container{}, barter{}, gift{}, pickpocket{};
     bool book{}, lockpicking{}, training{}, followerGear{};
     bool journalBrowseExperiment{}, journalInputTrace{}, menuDiagnostics{};
-    bool menuControllerPriority{}, bookDeferredUnpause{};
+    bool menuControllerPriority{}, bookDeferredUnpause{}, nativeTradeDialogue{};
     float autoCloseDistance{3.0f};
 
     constexpr bool any() const noexcept {
@@ -71,7 +71,57 @@ constexpr CloseAction closeAction(bool cacheOwnsOpenedMenu, bool offStack, bool 
     return CloseAction::restoreCached;
 }
 
-enum class Decision { changed, alreadyUnpaused, forwarded, ignoredShow, onStack, freezeFrame };
+// Read at the end of a trade movie update. A missing movie has unknown visibility.
+struct TradeSample {
+    unsigned pauses{}, flags{}, inputSuppressed{}, topicOpen{}, speaker{}, target{}, followerRemap{};
+    int movieVisible{-1}, tradeFocused{-1};
+    bool operator==(const TradeSample&) const = default;
+};
+
+struct TradeTrace {
+    TradeSample last{};
+    std::uint64_t lastTick{};
+    unsigned remaining{};
+    static constexpr unsigned budget = 128;
+
+    unsigned opening{}, views{};
+    std::uint64_t nextView{};
+
+    void begin(unsigned id) noexcept {
+        *this = {};
+        opening = id;
+        remaining = budget;
+    }
+
+    // List navigation and head motion should never consume dialogue heartbeats.
+    bool sampleView(std::uint64_t tick) noexcept {
+        if (!opening || views >= 100 || tick < nextView) return false;
+        ++views;
+        nextView = tick + 200;
+        return true;
+    }
+
+    bool observe(const TradeSample& sample, std::uint64_t tick) noexcept {
+        if (!remaining) return false;
+        // Preserve the first four samples for comparisons with earlier logs.
+        if (remaining <= budget - 4 && sample == last && tick - lastTick < 1000) return false;
+        --remaining;
+        last = sample;
+        lastTick = tick;
+        return true;
+    }
+};
+
+// Both follower and merchant handoffs can set closeInProgress while dialogue
+// remains interactive. Only shutMenu signals an actual shutdown here.
+constexpr const char* tradeDialogueRefusal(const auto& topics, unsigned speaker, bool matchingSpeaker) noexcept {
+    if (!topics.menuOpen) return "topic-not-open";
+    if (topics.shutMenu) return "dialogue-shutting";
+    if (!speaker) return "no-speaker";
+    return matchingSpeaker ? nullptr : "speaker-mismatch";
+}
+
+enum class Decision { changed, alreadyUnpaused, forwarded, ignoredShow, onStack, freezeFrame, trackPaused };
 constexpr std::uint32_t pauseBit = 1, onStackBit = 0x40, freezeBits = 0x20 | 0x1000000;
 
 constexpr bool initializedMenuCanRelease(std::uint32_t flags, std::uint32_t pauses, bool ready) noexcept {
@@ -89,9 +139,22 @@ constexpr bool bookCanRequestUpdate(bool requested, bool nativeMainThread, int j
     return !requested && nativeMainThread && jobs == 0 && (pageTexture || loadState == 2);
 }
 
-constexpr bool lockCanRequestUpdate(std::uint32_t flags, std::uint32_t pauses, bool initialized) noexcept {
-    return initializedMenuCanRelease(flags, pauses, !initialized);
-}
+enum class LockSetupAction { wait, useNativeSetup, requestUpdate };
+
+struct LockSetup {
+    bool sawFrame{};
+
+    // The first join can still see the previous menu's VR placement. Leave
+    // the lock paused through one frame before deciding whether setup is needed.
+    constexpr LockSetupAction afterJoin(std::uint32_t flags, std::uint32_t pauses, bool initialized) noexcept {
+        if (!initializedMenuCanRelease(flags, pauses, true)) return LockSetupAction::wait;
+        if (!sawFrame) {
+            sawFrame = true;
+            return LockSetupAction::wait;
+        }
+        return initialized ? LockSetupAction::useNativeSetup : LockSetupAction::requestUpdate;
+    }
+};
 
 constexpr bool lockCanRelease(std::uint32_t flags, std::uint32_t pauses, bool nativeMainThread,
                               bool initialized) noexcept {
@@ -154,17 +217,26 @@ constexpr bool journalProbeDesktop(std::wstring_view name) noexcept {
     return name == L"Default" || (name.size() > prefix.size() && name.starts_with(prefix));
 }
 constexpr std::uint32_t journalStockFlags = 0x40f2b;
-constexpr std::uint32_t journalClearedFlags = pauseBit | 0x20;
-constexpr Decision applyJournalProbe(std::uint32_t& flags, unsigned message, unsigned result,
-                                     bool stockInsertion, bool matchesMenu, bool ownsLocks,
-                                     std::uint32_t stackPauses, bool tabHandoff) noexcept {
-    // Restrict the change to the known initial Journal state with no paused parent.
-    // Without the tab handoff an unpaused Journal cannot change tabs: keep the stock pause.
+enum class JournalPage : int { unknown = -1, quests = 0, stats = 1, system = 2 };
+
+constexpr JournalPage journalPage(double value) noexcept {
+    if (value == 0) return JournalPage::quests;
+    if (value == 1) return JournalPage::stats;
+    if (value == 2) return JournalPage::system;
+    return JournalPage::unknown;
+}
+
+constexpr bool journalCanRunWorld(JournalPage page, bool verifiedMovie, bool systemBusy) noexcept {
+    return verifiedMovie && page == JournalPage::quests && !systemBusy;
+}
+
+constexpr Decision observeJournalShow(std::uint32_t flags, unsigned message, unsigned result,
+                                      bool stockInsertion, bool matchesMenu, bool ownsLocks,
+                                      std::uint32_t stackPauses, bool tabHandoff) noexcept {
     if (!tabHandoff || flags != journalStockFlags || stackPauses != 0) return Decision::forwarded;
     auto candidate = flags & ~0x20u;
     const auto decision = applyShow(candidate, message, result, stockInsertion, matchesMenu, ownsLocks);
-    if (decision == Decision::changed) flags = candidate;
-    return decision;
+    return decision == Decision::changed ? Decision::trackPaused : decision;
 }
 }
 

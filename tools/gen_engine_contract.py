@@ -42,12 +42,27 @@ TRACE_SLOTS = {
 MENU_TRACE_RANGES = {
     "bookTraceRanges": [(0x881A25, 30), (0x57C9B0, 31)],
     "lockpickingTraceRanges": [(0x8C3ED8, 0x62)],
+    # Layout proof for the values in readLockMechanics. Sample the native
+    # stores themselves and the limit calculation, independent of audio/UI
+    # calls later in the cylinder routine.
+    "lockMechanicsRanges": [(0x8C5FF0, 0x81), (0x8C6A2C, 0x46), (0x8C60D1, 8),
+                            (0x8C6340, 6), (0x8C6E2A, 7), (0x8C6E8D, 7)],
+    "lockCylinderProvenance": [(0x8C69F0, 0x137)],
+    "tradeStateRanges": [(0x8A14D7, 0x17), (0x8A1814, 0x3F), (0x8A1BC0, 0x13E)],
+    # Dialogue-driven placement request, flag consumer, transform writer, and IsMenuOpen.
+    "followerPanelPlacementRanges": [(0x6ABA62, 0x93), (0x6B5450, 0x29),
+                                     (0x6B534B, 0x83), (0xF1A3B0, 0xC1)],
+    "tradeRenderingRanges": [(0xF1C1E0, 0xEE), (0x8A2C68, 9)],
+    # Dialogue refresh saves its menu pointer at [rbp+0x70], clears input
+    # suppression and then repopulates and shows the pending topic list.
+    "tradeRefreshRanges": [(0x8A2100, 0x40), (0x8A28D5, 0x52)],
     "lockDeferredRanges": [(0x8C4C29, 0x2D)],
     "journalTabRanges": [(0x8D56A3, 13), (0x92E301, 18), (0x92EBEE, 0x8B),
                          # Physical tab mapping, key factory, and the stock
                          # Journal type-6 route to GFxMovieView::HandleEvent.
                          (0xF375B0, 0x6F), (0x92D381, 0x29), (0xF2A3F0, 0x3E), (0xF37730, 0xA)],
     "lockFrameRanges": [(0x14339A, 0x94), (0xF1B6FF, 0x28), (0x8C3F3A, 0x1DC)],
+    "lockRotationRanges": [(0xD06F10, 0x94), (0xD0DEB0, 0x354), (0x8C6D60, 0x64)],
     # Keep this separate to verify SKSEVR's exact four-byte operand change at
     # the final UI command callback while requiring the queue and reset context.
     "journalDrainRanges": [(0xF1B20B, 0x56)],
@@ -83,6 +98,14 @@ def contract(engine):
         raise SystemExit("Unexpected native input listener or queue-reset caller")
     if pe.get_qword_at_rva(0x173C550) != pe.OPTIONAL_HEADER.ImageBase + 0x8D3BF0:
         raise SystemExit("Unexpected MenuControls listener")
+    dialogue_branch = 0x8A1BE0
+    if (dialogue_branch % 8 or pe.get_data(dialogue_branch, 10).hex() != "00766b488b1d16356e01"
+            or pe.get_qword_at_rva(0x1734538) != pe.OPTIONAL_HEADER.ImageBase + 0x8A1BC0
+            or pe.get_data(0x8A2C68, 4).hex() != "4883e958"):
+        raise SystemExit("Unexpected VR Dialogue menu event sink or pause branch")
+    refresh_word = 0x8A28F0
+    if refresh_word % 8 or pe.get_data(refresh_word, 9).hex() != "6700c60555f1760200":
+        raise SystemExit("Unexpected VR Dialogue topic refresh input reset")
     for table, handler in TARGETS.values():
         if pe.get_qword_at_rva(table + 32) != pe.OPTIONAL_HEADER.ImageBase + handler:
             raise SystemExit("Unexpected stock ProcessMessage slot")
@@ -90,6 +113,11 @@ def contract(engine):
     close_bytes = pe.get_data(close_at, 8)
     if close_at % 8 or close_bytes[:1] != b'\xe8' or close_at + 5 + int.from_bytes(close_bytes[1:5], 'little', signed=True) != close_dispatch:
         raise SystemExit("Unexpected native close notification call")
+    rotation_word, rotation_evaluator = 0xD06F60, 0xD0DEB0
+    rotation_bytes = pe.get_data(rotation_word, 8)
+    if (rotation_word % 8 or rotation_bytes[:4] != b'\x48\x8b\xcb\xe8' or
+            rotation_word + 8 + int.from_bytes(rotation_bytes[4:], 'little', signed=True) != rotation_evaluator):
+        raise SystemExit("Unexpected NiControllerManager sequence evaluation call")
     ranges = [(0xF1AEAE, 18), (0xF1AF87, 18), (0xF1AAA3, 13),
               (0xF1A7D3, 9), (0xF1A7E9, 21), (0xF1AB30, 7), (0xF1AB5F, 41), (0xF1AB9C, 20), (close_dispatch, 32)]
     # ContainerMenu compares the native mode word to kPickpocket at this RVA.
@@ -101,6 +129,8 @@ def contract(engine):
     text = ["#pragma once", "#include <cstdint>", "#include <span>", "#include <array>", "namespace controllerMenus {",
             "constexpr std::uintptr_t stockShowReturn=0xf1aeb7, stackedUpdateReturn=0xf1acbd, cachedUpdateReturn=0xf1acfb;",
             "constexpr std::uintptr_t nativePauseSetter=0xf1bf80, nativeQueueAdd=0x175a10;",
+            f"constexpr std::uintptr_t lockRotationWord=0x{rotation_word:x}, lockRotationEvaluator=0x{rotation_evaluator:x};",
+            "constexpr std::uintptr_t lockRotationSequenceVtable=0x17fa688;",
             f"constexpr std::uintptr_t stockCloseCall={close_at}, stockCloseDispatch={close_dispatch};",
             "constexpr std::array<unsigned char,8> stockCloseWord{" + ",".join(map(str, close_bytes)) + "};",
             f"constexpr std::uintptr_t inputQueueClear=0x{clear_input:x}, playerAdmissionWord=0x{suspend_at:x}, playerInputWord=0x{player_at:x};",

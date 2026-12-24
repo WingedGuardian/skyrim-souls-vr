@@ -113,13 +113,16 @@ def main():
                     help='vcpkg "installed" dir, or a "packages" dir with <pkg>_x64-windows-static-md folders')
     ap.add_argument('--vs-version', help='vswhere version range, e.g. "[17.0,18.0)" for Visual Studio 2022')
     ap.add_argument('--toolset', help='MSVC toolset for vcvars, e.g. 14.44 (1.0 was built with 14.44.35207)')
-    ap.add_argument('--release', action='store_true', help='build 2.2.0 with only supported release menu options')
+    ap.add_argument('--release', action='store_true', help='build with the supported release menu options')
     args = ap.parse_args()
     output = OUT
 
     env = msvc_environment(args.vs_version, args.toolset)
     print(f'MSVC {env["VCToolsVersion"]} from {env.get("VSINSTALLDIR", "?")}')
     includes, libdirs = package_dirs(args.vcpkg)
+    # CommonLib includes SimpleMath.h directly. Newer DirectXTK ports place it
+    # in a subdirectory, while older ports put it at the include root.
+    includes += [path / 'directxtk' for path in includes if (path / 'directxtk' / 'SimpleMath.h').is_file()]
     libs = {name: next((d / name for d in libdirs if (d / name).is_file()), None)
             for name in ['spdlog.lib', 'fmt.lib', 'DirectXTK.lib']}
     if None in libs.values():
@@ -216,38 +219,51 @@ def main():
     ]
     cases = LOADER_CASES + priority_cases + follower_cases
     if args.release:
-        excluded = ('BookDeferredUnpause', 'LockpickingMenu', 'TrainingMenu',
-                    'JournalBrowseExperiment', 'JournalInputTrace', 'MenuDiagnostics')
+        excluded = ('BookDeferredUnpause', 'TrainingMenu',
+                    'JournalBrowseExperiment', 'JournalInputTrace', 'MenuDiagnostics', 'NativeTradeDialogue')
         excluded_cases = {f'{case}-{name.lower()}' for case in ('only', 'invalid') for name in excluded}
         cases = [(name, ini, True, int(name.startswith('invalid-'))) if name in excluded_cases
                  else (name, ini, ok, pools) for name, ini, ok, pools in cases]
         public_ini = (HERE / 'dist/SKSE/Plugins/SkyrimSoulsVRInventory.ini').read_text(encoding='utf-8')
+        if [line for line in public_ini.splitlines() if line.startswith('JournalMenu=')] != ['JournalMenu=0']:
+            raise SystemExit('release INI must default JournalMenu to 0')
+        if [line for line in public_ini.splitlines() if line.startswith('LockpickingMenu=')] != ['LockpickingMenu=1']:
+            raise SystemExit('release INI must enable LockpickingMenu')
         no_menus = '[General]\nControllerMenus=1\n'
         no_menus += ''.join(f'{key}=0\n' for key in MENU_KEYS if key not in excluded)
         no_menus += ''.join(f'{key}=1\n' for key in excluded)
         cases += [
             ('release-ini', public_ini, True, 1),
             ('release-nonshipping-keys-ignored', no_menus, True, 0),
+            ('release-journal-omitted', journal_only, True, 0),
             ('release-journal-on', journal_only + 'JournalMenu=1\n', True, 1),
             ('release-journal-off', journal_only + 'JournalMenu=0\n', True, 0),
             ('release-journal-invalid', journal_only + 'JournalMenu=yes\n', False, 0),
             ('release-book-and-journal-master-off', public_ini.replace('ControllerMenus=1', 'ControllerMenus=0'), True, 0),
         ]
     else:
-        cases += dev_cases + book_cases + [('dev-all-menus', dev_profile, True, 1)]
+        cases += dev_cases + book_cases + [
+            ('native-trade-disabled', journal_only + 'NativeTradeDialogue=0\n', True, 0),
+            ('native-trade-invalid', journal_only + 'NativeTradeDialogue=yes\n', False, 0),
+            ('dev-all-menus', dev_profile, True, 1),
+        ]
     for label, text, loads, pools in cases:
         ini.write_text(text)
         result = json.loads(run(f'loader-{label}', output / 'config_loader_host.exe',
                                 'valid-config' if loads else 'bad-config', dll))
         if not result['info_valid'] or bool(result['load']) != loads or result['pools'] != pools:
             raise SystemExit(f'loader case {label}: expected load={loads} pools={pools}, got {result}')
-        if args.release and label in ('product', 'release-ini') and result['pool_bytes'] != 192:
-            raise SystemExit(f'loader case {label}: controller priority did not reserve its trampoline')
+        release_pools = {'product': 304, 'release-ini': 336, 'only-lockpickingmenu': 224,
+                         'only-bartermenu': 288, 'only-followergear': 304}
+        if args.release and label in release_pools and result['pool_bytes'] != release_pools[label]:
+            raise SystemExit(f'loader case {label}: incorrect space for the native menu hooks')
+        if label == 'dev-all-menus' and result['pool_bytes'] != 336:
+            raise SystemExit(f'loader case {label}: native trade trampoline space was not reserved')
         loader[label] = 'pass'
     ini.unlink()
 
     report = {'dll': dll.name, 'dll_sha256': sha256(dll), 'msvc': env['VCToolsVersion'],
-              'profile': 'release-2.2.0' if args.release else 'development',
+              'profile': 'release-3.0.0' if args.release else 'development',
               'windows_sdk': env.get('WindowsSDKVersion', '').strip('\\'), 'tests': tests, 'loader_cases': loader,
               'commonlib_lib_sha256': sha256(args.commonlib_lib)}
     (output / 'build-report.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
